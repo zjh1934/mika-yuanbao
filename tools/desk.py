@@ -3,16 +3,29 @@
 
 只用 Python 标准库，不装任何东西，不需要懂 GitHub API，不需要读工程文档。
 
-三条命令就够：
+几条命令：
 
-    python3 desk.py read                        # 看这一轮（唯一要读的东西）
-    python3 desk.py schema phone_launch_app    # 需要写参数时，查某一个工具
+    python3 desk.py read                        # 看这一轮（唯一要读的东西），并认领它
+    python3 desk.py schema phone_observe       # 按需查某一个工具的参数
+    python3 desk.py check '<JSON>'             # 只校验不提交，想先试格式时用
     python3 desk.py write '<JSON>'             # 交回执
     python3 desk.py say '想主动说的话'          # 可选：主动插一句话给用户
+
+`read` 会记下这一轮的认领凭证；`write` 会核对它，若期间仓里换了别的轮次就拒绝交，
+避免「读了 A、回给了 B」。这是唯一一处状态，别的都不用记。
 
 凭据从环境变量 YUANBAO_TOKEN 读，不写进任何文件、不进仓。
 所有「该怎么做」的规矩都在 work/next_round.json 自带的 system 字段里 ——
 那是 Mika 自己写给模型的，本脚本只负责搬文件，不解释、不追加规矩。
+
+下载（公开仓偶发慢，带超时重试；不行就用私有仓备用路径）：
+
+    curl -fsSL --max-time 20 --retry 2 -o desk.py \
+      https://raw.githubusercontent.com/zjh1934/mika-yuanbao/main/tools/desk.py
+
+    curl -fsSL --max-time 20 -H "Authorization: Bearer $YUANBAO_TOKEN" \
+      "https://api.github.com/repos/zjh1934/yuanbao-phone-relay/contents/tools/desk.py?ref=relay" \
+      | python3 -c "import sys,json,base64;open('desk.py','wb').write(base64.b64decode(json.load(sys.stdin)['content']))"
 """
 import base64
 import json
@@ -25,6 +38,7 @@ import urllib.request
 REPO = "zjh1934/yuanbao-phone-relay"
 BRANCH = "relay"
 NEXT = "work/next_round.json"
+CUR = ".desk_current.json"          # 本地认领凭证：read 认领，write 核对
 ANSWERS = "work/answers"
 PUSH = "push"
 TOKEN = os.environ.get("YUANBAO_TOKEN", "").strip()
@@ -86,7 +100,13 @@ def put_new(path, text, msg):
     return False, "没送达，HTTP %s" % c2
 
 
-def load_round():
+def load_round(fresh=True):
+    """fresh=True 读仓里的权威版本；fresh=False 读本地认领的那一份（不联网）。"""
+    if not fresh and os.path.exists(CUR):
+        try:
+            return json.load(open(CUR, encoding="utf-8"))
+        except Exception:
+            pass
     t = text_of(NEXT)
     if not t:
         return None
@@ -96,11 +116,17 @@ def load_round():
         return None
 
 
+def claim(round_obj):
+    json.dump(round_obj, open(CUR, "w", encoding="utf-8"),
+              ensure_ascii=False, indent=2)
+
+
 def cmd_read():
     r = load_round()
     if not r or not r.get("rid"):
         print("现在没有活。直接结束这一轮，不用等、不用找别的文件。")
         return
+    claim(r)      # 认领：write 时会回来核对，防止期间换了轮次
     print("=" * 60)
     print("这一轮要回的请求 id：%s" % r["rid"])
     print("还有 %s 条在排队" % r.get("pending_count", 0))
@@ -154,9 +180,9 @@ def cmd_read():
 
 
 def cmd_schema(name):
-    r = load_round()
-    if not r:
-        print("先 read")
+    r = load_round(fresh=False)
+    if not r or not r.get("rid"):
+        print("先 read 认领这一轮")
         return
     for t in r.get("tools", []):
         if t.get("name") == name:
@@ -167,7 +193,7 @@ def cmd_schema(name):
           % (name, [t.get("name") for t in r.get("tools", [])]))
 
 
-def cmd_write(payload):
+def cmd_write(payload, dry=False):
     if not payload.strip():
         print("空的，不交")
         return
@@ -180,9 +206,18 @@ def cmd_write(payload):
     if not isinstance(parts, list) or not parts:
         print("要有 parts，且不能为空")
         return
-    r = load_round()
+    if not os.path.exists(CUR):
+        print("先跑 read 认领这一轮，再交")
+        return
+    r = load_round(fresh=False)          # 我认领的那一轮
+    live = load_round(fresh=True)        # 仓里现在的权威版本
     if not r or not r.get("rid"):
-        print("这一轮已经处理完了，别交")
+        print("凭证坏了，重新 read")
+        return
+    if not live or live.get("rid") != r.get("rid"):
+        print("✗ 期间换轮次了（我认领的是 %s，仓里现在是 %s）。"
+              "重新跑 read，别把这句回给别的轮。" %
+              (r.get("rid", "")[:12], (live or {}).get("rid", "无")[:12]))
         return
     names = {t.get("name") for t in r.get("tools", [])}
     for p in parts:
@@ -203,11 +238,16 @@ def cmd_write(payload):
     o["by"] = "yuanbao"
     o["stop_reason"] = o.get("stop_reason") or (
         "ToolUse" if any(p.get("type") == "tool_call" for p in parts) else "EndTurn")
+    if dry:
+        print("✓ 格式与工具名都通过（未提交）：\n" +
+              json.dumps(o, ensure_ascii=False, indent=2))
+        return
     ok, msg = put_new("%s/%s.json" % (ANSWERS, r["rid"]),
                       json.dumps(o, ensure_ascii=False, indent=2),
                       "answer from a fresh desk: " + r["rid"][:12])
     print(("✓ " if ok else "✗ ") + msg)
     if ok:
+        # 凭证留着，防止重复交；read 会拿到仓里更新后的下一轮再覆盖它
         print("交完了，结束这一轮。守望会校验并送回 Mika。")
 
 
@@ -233,6 +273,8 @@ def main():
         cmd_schema(rest[0])
     elif cmd == "write" and rest:
         cmd_write(" ".join(rest))
+    elif cmd == "check" and rest:
+        cmd_write(" ".join(rest), dry=True)
     elif cmd == "say" and rest:
         cmd_say(" ".join(rest))
     else:
