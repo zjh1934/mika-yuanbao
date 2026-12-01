@@ -26,6 +26,7 @@ FORBIDDEN = [
     '把这个对话交给', '整块复制贴过去', '交给一个新对话',
     'export ', 'Authorization: Bearer', 'ghp_', '建议', '撤销',
     '前台轮', '后台执行轮', '前台那一轮', '派下去之后',
+    '别把对话关掉', '只有我说停才停', '长期活儿', '接管', '控制链路',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
 if bad:
@@ -38,6 +39,8 @@ MUST = [
     'py_compile', 'head -40', 'raw.githubusercontent.com', '.yuanbao_auth',
     'desk.py wait', 'desk.py schema', 'frames/', '短码', '核对',
     '每一句都是要办事的', '一次一个', '按来的顺序',
+    '120 分钟', '60 秒', '等待预算用完', '目标清单', '观测诊断',
+    'snapshotId', 'partial', 'found:false', 'ref', '旧画面',
 ]
 miss = [w for w in MUST if w not in TPL]
 if miss:
@@ -78,7 +81,7 @@ watch_tpl = ROOT.parent / 'relay_daemon/invite_card.md'
 watch_tpl.write_text(TPL, encoding='utf-8')
 print('  [ok] relay_daemon/invite_card.md')
 
-md = ('# 新对话入职提示词（v0.10 · 三端同源）\n\n'
+md = ('# 新对话入职提示词（v0.14 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
@@ -100,7 +103,10 @@ md = ('# 新对话入职提示词（v0.10 · 三端同源）\n\n'
       '## 多轮活\n\n'
       'Mika 一句话会连着/并发来好几轮，每轮一个独立文件，按序处理不丢。'
       '工具结果全文进下一轮 `read`（控件树 ref、snapshotId、截图落盘）。'
-      '事没办完就出 `tool_call`，办成了才回不带 `tool_call` 的纯文字收尾。\n')
+      '事没办完就出 `tool_call`，办成了才回不带 `tool_call` 的纯文字收尾。'
+      '`wait` 默认在岗 120 分钟；目标清单跨轮保留，未划掉的项会挡住提前收尾。'
+      '观测诊断把 treeQuality partial / found:false / 帧时序提到最前；'
+      '回执引用的 ref 与 snapshotId 必须来自本轮观测。\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
 print('  [ok] %s (%d B)' % (out_md.name, len(md.encode())))
