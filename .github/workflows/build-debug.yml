@@ -1,0 +1,85 @@
+name: Build debug APK (no secrets needed)
+
+# 阶段一用：debug 包用 Android 默认 debug keystore，不需要任何 Secrets。
+# 先验证整条构建链路能通、让你能装上真机看 Mika 本体。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Mika 上游 commit / tag'
+        required: false
+        default: 'HEAD'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-debug.yml']
+
+concurrency:
+  group: build-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Mika upstream (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: wangzan101/Mika
+          ref: ${{ inputs.upstream_ref || 'HEAD' }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Stage our overlay (resources only; chat wire-up is next)
+        run: |
+          set -e
+          mkdir -p upstream/companions/yuanbao-chat-bus
+          cp -r bridge/* upstream/companions/yuanbao-chat-bus/
+          mkdir -p upstream/plugins
+          cp -r plugins/com.mika.yuanbao-chat upstream/plugins/
+          cp docs/装好之后填什么.md upstream/YUANBAO_SETUP.md
+          echo "overlay staged: $(git -C upstream rev-parse --short HEAD 2>/dev/null || echo pinned)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('upstream/**/*.gradle*', 'upstream/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      - name: Build debug APK
+        working-directory: upstream
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Locate APK
+        id: apk
+        run: |
+          set -e
+          APK=$(find upstream/app/build/outputs/apk -name '*.apk' | head -1)
+          test -n "$APK" || { echo "::error::no apk produced"; exit 1; }
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mika-yuanbao-debug
+          path: ${{ steps.apk.outputs.path }}
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          echo "### 出包完成" >> $GITHUB_STEP_SUMMARY
+          echo "阶段一 debug 包已生成，去 Actions 页下载 artifact \`mika-yuanbao-debug\`。" >> $GITHUB_STEP_SUMMARY
+          echo "会话通道接线（聊天入口 → 中转仓）是下一步，本包先验证构建链路与真机安装。" >> $GITHUB_STEP_SUMMARY

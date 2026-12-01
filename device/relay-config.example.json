@@ -1,0 +1,17 @@
+{
+  "_note": "示例文件，不含真实凭据。装好后由 App 设置页写入加密存储；此文件只是字段说明。",
+  "repo": "zjh1934/yuanbao-phone-relay",
+  "branch": "relay",
+  "token": "<在 App 设置里粘贴，存入 Android 加密容器，绝不进仓库>",
+  "device_id": "phone-1",
+  "poll_interval_sec": 20,
+  "hmac_key": "<可选：验签密钥，与 token 分开存>",
+  "chat_inbox": "chat/inbox",
+  "chat_outbox": "chat/outbox",
+  "task_inbox": "task/inbox",
+  "task_outbox": "task/outbox",
+  "state_path": "state/state.json",
+  "stop_path": "STOP",
+  "mika_local_api": "http://127.0.0.1:<port>/api/v1/tasks",
+  "_hard_boundary": "黑名单、验签公钥、kill switch 编译进 APK，不在此配置里，也不允许被仓内文本改写。"
+}
