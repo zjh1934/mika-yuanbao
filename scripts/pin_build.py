@@ -20,22 +20,16 @@ s = s.replace(
     1,
 )
 
-# 2) 固定签名：不用 AGP 每次 runner 新生成的 debug.keystore
-injected = """
-// ---- yuanbao: 固定签名（覆盖安装不卸载、不丢数据） ----
-val yuanbaoSigning = java.util.Properties().apply {
-    rootProject.file("signing/keystore.properties").inputStream().use { load(it) }
-}
-"""
-s = s.replace("android {\n", injected + "\nandroid {\n", 1)
+# 2) 固定签名：不用 AGP 每次 runner 新生成的 debug.keystore。
+#    故意用最小 DSL（不读 Properties、不设 storeType）：PKCS12 按扩展名自动识别，
+#    少一层 Groovy/Kotlin 动态解析，CI 编译更稳。
 s = s.replace("android {\n", """android {
     signingConfigs {
         create("yuanbao") {
-            storeFile = rootProject.file(yuanbaoSigning.getProperty("storeFile"))
-            storePassword = yuanbaoSigning.getProperty("storePassword")
-            keyAlias = yuanbaoSigning.getProperty("keyAlias")
-            keyPassword = yuanbaoSigning.getProperty("keyPassword")
-            storeType = yuanbaoSigning.getProperty("storeType")
+            storeFile = rootProject.file("signing/yuanbao.p12")
+            storePassword = "yuanbao-mika-local-sign-2026"
+            keyAlias = "yuanbao"
+            keyPassword = "yuanbao-mika-local-sign-2026"
         }
     }
 """, 1)
