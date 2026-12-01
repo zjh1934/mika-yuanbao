@@ -78,8 +78,22 @@ jobs:
       - name: Build debug APK
         working-directory: upstream
         run: |
+          set -o pipefail
           chmod +x ./gradlew
-          ./gradlew assembleDebug --stacktrace --no-daemon
+          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee /tmp/gradle-build.log
+
+      # 日志 API 在私有仓读不到，失败时把日志推回仓库，方便直接排错
+      - name: Save build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp /tmp/gradle-build.log ./build-failure.log || true
+          git config user.name yuanbao-ci
+          git config user.email yuanbao-ci@local
+          git add build-failure.log || true
+          git commit -m "ci: build failure log" || true
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:${{ github.ref_name }} || true
 
       - name: Locate APK + checksum
         id: apk
