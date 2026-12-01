@@ -326,17 +326,31 @@ def cmd_read():
     if text_of(STOP):
         print("收到 STOP。停止领新活，这一轮对话结束。")
         return
-    r = load_round(tid)
+    r = load_round(tid, fresh=True)
+
+    def state_line(st):
+        if not st:
+            return "working（状态卡还没建）"
+        return "%s · 第 %s 步 · %s" % (st.get("status"), st.get("step", "?"),
+                                     st.get("done_reason") or st.get("last_rid", "")[:12])
+
+    st = r.get("task_state") if r else None
     if not r or not r.get("rid"):
-        print("对话 %s 当前没有待办。**你还在岗**，守望会一直把新轮次顶上来。" % tid)
-        print("  不是结束，继续等：python3 desk.py loop 或 daemon。")
+        st = st or task_state_of(tid)
+        print("对话 %s 当前没有待办。任务状态：%s" % (tid, state_line(st)))
+        if (st or {}).get("status") == "done":
+            print("  这件活已经结束。等 Mika 里下一句新指令，守望会顶出新的一轮。")
+        elif (st or {}).get("status") == "interrupted":
+            print("  上一轮被 APP 超时停住了，别接着做；等新指令。")
+        else:
+            print("  还在推进中，守望正把下一步顶上来。继续等：python3 desk.py loop 或 daemon。")
         return
     claim(r)
-    print("=" * 60)
+    print("=" * 64)
     print("对话 %s · 这一轮 %s" % (tid[:28], r["rid"]))
-    print("同一件活的第 %s 轮 · 后面还排着 %s 条 · 状态：在岗，不结束" %
-          (r.get("task_step", "?"), r.get("pending_count", 0)))
-    print("=" * 60)
+    print("同一件活的第 %s 步 · 任务状态：%s · 被跳过的前序轮 %s" %
+          (r.get("task_step", "?"), state_line(st), r.get("superseded_count", 0)))
+    print("=" * 64)
     print("\n【Mika 自带的 system 原文 —— 你要遵守的全部规矩】\n")
     print(r.get("system", ""))
     print("\n【这一轮能用的工具】（%s 个）" % len(r.get("tools", [])))
@@ -345,20 +359,35 @@ def cmd_read():
         print("  - %-28s %s" % (t.get("name", ""), d))
     print("\n  查参数：python3 desk.py schema <工具名>")
     print("\n【用户这一句】\n%s" % r.get("user", ""))
-    print("\n【最近的对话】")
-    for m in r.get("messages", [])[-8:]:
-        parts = []
+
+    if r.get("is_followup"):
+        print("\n【这一轮的性质】上一步的工具结果回来了，这是同一件活的下一步。")
+        print("  先读下面【工具结果】全文（里面有 screen.tree / treeChanges 的 ref 与 snapshotId），")
+        print("  再决定：继续出下一个 tool_call，或者这件活已经办成、直接回纯文字结束。")
+        print("  只看开头几行就往下写，会丢掉可点的 ref，手机就会点错或原地打转。")
+        lt = r.get("last_tool") or {}
+        if lt:
+            print("  最后一条工具结果：call_id=%s · is_error=%s · 长度 %s 字" %
+                  (lt.get("call_id"), lt.get("is_error"), lt.get("content_len")))
+
+    print("\n【这一轮的完整上下文（工具结果不截断）】")
+    for m in r.get("messages", []):
+        print("  --- [%s] ---" % m.get("role"))
         for p in m.get("parts", []):
             k = p.get("type")
             if k == "text":
-                parts.append("文字:" + (p.get("text") or "")[:260])
+                print("  文字: " + (p.get("text") or "")[:4000])
+            elif k == "thinking":
+                print("  思考: " + (p.get("text") or "")[:1000])
             elif k == "tool_call":
-                parts.append("工具调用:%s %s" % (p.get("name"), (p.get("arguments") or "")[:160]))
+                print("  工具调用: %s(id=%s, args=%s)" %
+                      (p.get("name"), p.get("id"), (p.get("args") or p.get("arguments") or "")[:2000]))
             elif k == "tool_result":
-                parts.append("工具结果:" + (p.get("content") or "")[:200])
+                print("  工具结果(call_id=%s, is_error=%s):" %
+                      (p.get("call_id") or p.get("callId"), p.get("is_error")))
+                print("  " + (p.get("content") or "")[:20000].replace("\n", "\n  "))
             elif k == "image":
-                parts.append("[图片，已落盘，见下方]")
-        print("  [%s] %s" % (m.get("role"), " | ".join(parts)))
+                print("  [图片，见下方落盘路径]")
     os.makedirs("frames", exist_ok=True)
     n = 0
     for mi, m in enumerate(r.get("messages", [])):
@@ -368,8 +397,9 @@ def cmd_read():
                 fn = "frames/round_%s_%s%s" % (r["rid"][:8], n, ext)
                 try:
                     open(fn, "wb").write(base64.b64decode(p["base64"]))
-                    print("\n  🖼 图片已落盘：%s (%sx%s) —— 打开亲眼看再描述"
-                          % (os.path.abspath(fn), p.get("w", "?"), p.get("h", "?")))
+                    print("\n  🖼 图片已落盘：%s (%sx%s, screenshot_id=%s) —— 打开亲眼看再描述"
+                          % (os.path.abspath(fn), p.get("w", "?"), p.get("h", "?"),
+                             p.get("screenshot_id")))
                     n += 1
                 except Exception as e:
                     print("  图片落盘失败", e)
@@ -379,7 +409,20 @@ def cmd_read():
     print("  整条收尾： python3 desk.py write '<JSON>'")
     print("  内容长就分多段： stream '第一段' → stream '第二段' → write 收尾")
     print("  不确定格式： check '<JSON>'（只校验不提交）")
-    print("\n交完**继续在岗**等下一轮，别退出对话。只有 work/STOP.json 能让你停。")
+    if (st or {}).get("status") == "done":
+        print("\n这件活的状态卡已经是 done。别再给它出工具调用，等下一句新指令。")
+    else:
+        print("\n交完继续等同一件活的下一步结果；Mika 把工具结果送回来时守望会顶新一轮。")
+
+
+def task_state_of(tid):
+    t = text_of("%s/%s/task_state.json" % (THREADS, tid))
+    if not t:
+        return None
+    try:
+        return json.loads(t)
+    except Exception:
+        return None
 
 
 def _claimed():
@@ -563,7 +606,11 @@ def cmd_loop(minutes=55):
             print("完整内容已写 desk_live.md；python3 desk.py read → write / stream")
         elif not rid and seen != "__idle__":
             seen = "__idle__"
-            print("当前没待办，仍在岗等待（不是结束）。")
+            st = task_state_of(tid) or {}
+            print("当前没待办，仍在岗等待。任务状态：%s %s" %
+                  (st.get("status", "?"), st.get("done_reason", "")))
+            if st.get("status") == "done":
+                print("  这件活已经收尾，等 Mika 里下一句新指令。")
         lv = text_of(LIVE)
         if lv:
             open("desk_live_status.md", "w", encoding="utf-8").write(lv)
