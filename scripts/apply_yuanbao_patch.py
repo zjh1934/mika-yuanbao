@@ -45,6 +45,11 @@ dl = APP / "settings/YuanbaoLifecycle.kt"
 shutil.copy(ROOT / "src/YuanbaoLifecycle.kt", dl)
 print(f"  [ok]   {dl.relative_to(UP)} ({dl.stat().st_size} bytes)")
 
+# 1e) 新文件：入职卡正文（由 gen_invite.py 从 invite_card.md 生成，三端同源）
+ic = APP / "settings/InviteCard.kt"
+shutil.copy(ROOT / "src/InviteCard.kt", ic)
+print(f"  [ok]   {ic.relative_to(UP)} ({ic.stat().st_size} bytes)")
+
 # 2) ProviderStore 启动后注入内置主模型 → 「还没有能用的模型」红字消失
 patch(
     "app/src/main/java/com/wangzan101/mika/settings/ProviderStore.kt",
