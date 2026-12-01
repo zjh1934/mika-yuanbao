@@ -263,7 +263,7 @@ def cmd_claim(arg=None):
 
 
 def cmd_invites():
-    c, listing = req(INVITES)
+    c, listing, _ = req(INVITES)
     rows = [x["name"] for x in listing if isinstance(listing, list)
             and x["name"].endswith(".json")] if c == 200 else []
     print("=== 待绑定的 Mika 对话（在 Mika 里复制入职卡拿 tid）===")
