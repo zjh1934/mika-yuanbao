@@ -4,39 +4,42 @@ import android.content.Context
 import android.util.Base64
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.chat.CurrentChat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
 
 /**
  * 三端对齐的「对话生命周期」。
  *
  * Mika 里删掉一个对话 → 仓里关于它的一切清掉；Mika 里新建一个对话 → 仓里多一份。
- *   APP   ：delete() 时写 work/tombstones/<tid>.json，平时写 work/conversations.json（本地存活 id 快照）
- *   守望  ：读墓碑/快照，执行 GC，把该 tid 的请求、回执、认领、入职卡、轮次、分片全删
- *   打工端：desk.py read/join 看到 tid 已不在存活快照，就明确回「这个对话被删了，去复制新卡」
+ *   APP   ：delete() 时写 work/tombstones/<tid>.json，下一轮请求时写存活快照
+ *   守望  ：读墓碑/快照执行 GC，并留 work/dead.json（只存已删 tid，不存内容）
+ *   打工端：desk.py read/join 看到墓碑或 dead 名单，明确回「去复制新卡」
  *
- * 所有网络都在后台协程里，delete() 是 @Synchronized，绝不能在这里同步发请求。
+ * 全部仓写走单线程 worker：一次性删掉十几个对话时，N 个并发 PUT 会互相撞 409，
+ * 墓碑丢一个，那个对话在仓里就永远清不掉。串行 + 三次重试才靠得住。
+ * delete() 是 @Synchronized，这里绝不能同步发请求。
  */
 object YuanbaoLifecycle {
     private const val REPO = "zjh1934/yuanbao-phone-relay"
     private const val BRANCH = "relay"
     private const val API = "https://api.github.com/repos/$REPO/contents"
     private const val CONVOS = "work/conversations.json"
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val worker = Executors.newSingleThreadExecutor(ThreadFactory { r ->
+        Thread(r, "yuanbao-lifecycle").apply { isDaemon = true }
+    })
 
     @Volatile private var lastIds: Set<String>? = null
     @Volatile private var lastSync = 0L
 
-    /** ConversationStore.delete() 第一行调用。删对话这件事本身是同步的，仓的活全丢后台。 */
+    /** ConversationStore.delete() 第一行调用。只起一个排队任务，立刻返回。 */
     fun onDeleted(tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
-        scope.launch {
+        worker.execute {
             runCatching {
                 val token = YuanbaoTokenStore().token() ?: return@runCatching
                 val body = JSONObject()
@@ -45,21 +48,22 @@ object YuanbaoLifecycle {
                     .put("by", "mika-app")
                     .put("reason", "conversation_deleted")
                     .toString()
-                put(token, "work/tombstones/$tid.json", body)
-                lastIds = null          // 强制下一轮重算存活快照
-                sync()
-                YuanbaoDiag.note("对话已删，仓里等待清理：$tid")
-            }
+                // 只新建：重复删同一个对话不会覆盖，也不会误删守望刚清过的痕迹
+                putIfAbsent(token, "work/tombstones/$tid.json", body, 3)
+                lastIds = null      // 快照作废，等下一次请求重算
+                YuanbaoDiag.note("对话已删，墓碑已写：$tid")
+            }.onFailure { YuanbaoDiag.note("写墓碑没成：${it.javaClass.simpleName}") }
         }
     }
 
-    /** 每轮 complete 顺带调一次；本地对话集合没变就一个请求都不发。 */
+    /** 每轮 complete 顺带调一次；本地对话集合没变就一个请求都不发。也丢 worker，不挡模型等待。 */
     fun sync(context: Context = YuanbaoRuntime.context()) {
+        val app = context.applicationContext
         val now = System.currentTimeMillis()
         if (lastIds != null && now - lastSync < 20_000L) return
         val ids = mutableSetOf<String>()
         runCatching {
-            val store = ConversationStore.shared(context)
+            val store = ConversationStore.shared(app)
             // 归档的对话也算活着：别把用户暂时收起来的对话当成删掉。
             store.list(includeArchived = true).forEach { ids += it.id }
             when (val cur = store.currentChat()) {
@@ -69,34 +73,56 @@ object YuanbaoLifecycle {
         }
         val snap = ids.toSet()
         if (snap == lastIds) { lastSync = now; return }
-        val token = YuanbaoTokenStore(context).token() ?: return
-        val body = JSONObject()
-            .put("ts", now / 1000)
-            .put("by", "mika-app")
-            .put("alive", JSONArray(snap.sorted()))
-            .toString()
-        runCatching {
-            put(token, CONVOS, body)
-            lastIds = snap
-            lastSync = now
-            YuanbaoDiag.note("对话快照：${snap.size} 个")
+        worker.execute {
+            runCatching {
+                val token = YuanbaoTokenStore(app).token() ?: return@runCatching
+                val body = JSONObject()
+                    .put("ts", now / 1000)
+                    .put("by", "mika-app")
+                    .put("alive", JSONArray(snap.sorted()))
+                    .toString()
+                put(token, CONVOS, body, 3)
+                lastIds = snap
+                lastSync = System.currentTimeMillis()
+                YuanbaoDiag.note("对话快照：${snap.size} 个")
+            }.onFailure { YuanbaoDiag.note("写快照没成：${it.javaClass.simpleName}") }
         }
     }
 
-    /** 只新建/更新这一个仓文件。PUT 前取 sha，409/422 重取一次。 */
-    private fun put(token: String, path: String, content: String) {
-        val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        var sha = shaOf(token, path)
-        repeat(2) {
-            val body = JSONObject()
-                .put("message", "yuanbao: $path")
-                .put("content", encoded)
-                .put("branch", BRANCH)
-            sha?.let { body.put("sha", it) }
-            val (code, _) = call(token, path, "PUT", body.toString())
-            if (code in 200..299) return
-            sha = shaOf(token, path)
+    /** 只新建。已存在就跳过，并发下别人先写也当跳过。 */
+    private fun putIfAbsent(token: String, path: String, content: String, tries: Int) {
+        repeat(tries) { attempt ->
+            val (code, _) = call(token, path, "GET")
+            if (code == 200) return                         // 已存在，幂等
+            val (c2, _) = call(token, path, "PUT", envelope(path, content, null))
+            if (c2 in 200..299) return
+            if (c2 == 409 || c2 == 422) {
+                // 同一 branch 连续写会撞 409，不代表文件已存在；退一下再试
+                Thread.sleep(300L * (attempt + 1))
+                return@repeat
+            }
+            if (attempt == tries - 1) YuanbaoDiag.note("墓碑写仓 $tries 次没成：$path ($c2)")
         }
+    }
+
+    /** 新建或更新：PUT 前取 sha，409/422 重取一次再写。 */
+    private fun put(token: String, path: String, content: String, tries: Int) {
+        repeat(tries) { attempt ->
+            val sha = shaOf(token, path)
+            val (code, _) = call(token, path, "PUT", envelope(path, content, sha))
+            if (code in 200..299) return
+            if (attempt == tries - 1) YuanbaoDiag.note("快照写仓 $tries 次没成：$path ($code)")
+            Thread.sleep(400L * (attempt + 1))
+        }
+    }
+
+    private fun envelope(path: String, content: String, sha: String?): String {
+        val body = JSONObject()
+            .put("message", "yuanbao: $path")
+            .put("content", Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            .put("branch", BRANCH)
+        sha?.let { body.put("sha", it) }
+        return body.toString()
     }
 
     private fun shaOf(token: String, path: String): String? {
