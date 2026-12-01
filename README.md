@@ -37,7 +37,7 @@ upstream.md                      同步上游的操作步骤
 
 ## 凭据
 
-令牌按你说的放在 Workspace 的 `.secrets/` 里，你我与软件共用一份；但它**不进本仓任何一次 commit**。运行时从设备加密配置注入，CI 侧走 Actions Secrets。原因不是规矩，是让它能长期可用：仓库里出现明文会被 secret scanning 扫到并可能触发吊销，那一下软件和你会一起断连。
+令牌按你说的放在 Workspace 的 `.secrets/` 里，你我与软件共用一份；但它**不进本仓任何一次 commit**。运行时从设备加密配置注入，CI 侧走 Actions Secrets。实测免费私有仓不带 Secret Scanning（422），所以没有自动兜底：令牌进 commit 就永久留在 git 历史里，只能靠 `.gitignore` 和这条纪律。
 
 ## 阶段一
 
