@@ -35,6 +35,41 @@ object YuanbaoLifecycle {
 
     @Volatile private var lastIds: Set<String>? = null
     @Volatile private var lastSync = 0L
+    /** 最近一次确定下来的窗口 id。currentChat() 短暂变成 Fresh / null 时兜底，
+     *  免得同一个窗口里的一句话被归进 _legacy、跟别的窗口串台。 */
+    @Volatile private var lastOpenTid: String? = null
+
+    fun lastOpenTid(): String? = lastOpenTid
+
+    /**
+     * 用户「新建一个对话窗口」的那一刻（ConversationStore.setCurrent 变成 Open）调用。
+     * 卡在窗口创建时就发，不等第一句话；窗口里来来回回发多少句都不再发第二张。
+     * setCurrent 是 @Synchronized，这里只往 worker 丢一个任务立刻返回。
+     */
+    fun onOpened(tid: String) {
+        if (tid.isBlank() || tid == "_legacy") return
+        lastOpenTid = tid
+        worker.execute {
+            runCatching {
+                val token = YuanbaoTokenStore().token() ?: return@runCatching
+                val meta = JSONObject()
+                    .put("tid", tid)
+                    .put("ts", System.currentTimeMillis() / 1000)
+                    .put("how", "python3 desk.py join $tid")
+                    .toString()
+                putIfAbsent(token, "work/invites/$tid.json", meta, 3)
+                val body = JSONObject()
+                    .put("by", "yuanbao")
+                    .put("t", System.currentTimeMillis() / 1000)
+                    .put("kind", "invite")
+                    .put("thread", tid)          // YuanbaoPush 按它送回这个窗口
+                    .put("text", InviteCard.render(tid, token))
+                    .toString()
+                putIfAbsent(token, "push/invite2-$tid.json", body, 3)
+                YuanbaoDiag.note("窗口已开，入职卡就位：$tid")
+            }.onFailure { YuanbaoDiag.note("窗口卡没写成：${it.javaClass.simpleName}") }
+        }
+    }
 
     /** ConversationStore.delete() 第一行调用。只起一个排队任务，立刻返回。 */
     fun onDeleted(tid: String) {

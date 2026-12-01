@@ -102,6 +102,23 @@ patch(
 """,
 )
 
+# 5b) 新建/切到一个对话窗口的那一刻就发入职卡，不等用户发第一句。
+#     setCurrent 是 @Synchronized，onOpened 只往 worker 丢任务立刻返回。
+patch(
+    "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
+    """        _current.value = target
+    }
+
+    private fun readCurrent(): CurrentChat? {""",
+    """        _current.value = target
+        if (target is CurrentChat.Open) {
+            com.wangzan101.mika.settings.YuanbaoLifecycle.onOpened(target.id)
+        }
+    }
+
+    private fun readCurrent(): CurrentChat? {""",
+)
+
 # 5) 删除对话的那一刻就告诉仓：用全限定名，不改上游 import；onDeleted 内部全异步，不挡 @Synchronized
 patch(
     "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",

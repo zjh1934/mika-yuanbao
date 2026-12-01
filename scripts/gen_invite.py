@@ -24,6 +24,7 @@ FORBIDDEN = [
     '我明确授权', '长期活儿', '长期令牌', '只有我本人说停才停', '别把对话关掉',
     '常驻', '持续接管', '接管设备', '控制链路', '真的去点', '去滑', '开我手机上的 App',
     '一段一段贴 JSON', '每轮把那段 JSON 贴给你', '回一段 JSON 给我',
+    '把这个对话交给', '整块复制贴过去', '交给一个新对话',
     'export ', 'ghp_', '建议', '撤销',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
@@ -33,7 +34,9 @@ if bad:
 
 MUST = ['__TID__', '__TOKEN__', 'desk.py join', 'desk.py read', 'desk.py write',
         'rid', 'parts', 'stop_reason', 'tool_call', 'tools', 'system',
-        'py_compile', 'head -30', '一批接一批']
+        'py_compile', 'head -30', '一批接一批',
+        # 一个对话窗口 = 一个 tid，来来回回发多少句都不换卡
+        '同一个 tid', '来来回回', '不用换卡', '另开一个窗口']
 miss = [w for w in MUST if w not in TPL]
 if miss:
     print('  [FAIL] 模板缺脚本模式关键要素:', miss)

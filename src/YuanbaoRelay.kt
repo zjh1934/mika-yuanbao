@@ -431,30 +431,11 @@ class YuanbaoRelayModel : StreamingChatModel {
         return t.take(16).ifBlank { "新对话" }
     }
 
-    /** 只新建：给这个 Mika 对话生成一张专属入职卡，经 YuanbaoPush 回到同一个对话气泡里。 */
+    /** 窗口创建时 Lifecycle 已经发过卡；这里只是进程重启/卡被清掉时的兜底。
+     *  同一个窗口只调一次，窗口里来来回回发多少句都不会再弹第二张。 */
     private fun ensureInvite(token: String, tid: String) {
         if (tid.isBlank() || tid == "_legacy" || !invited.add(tid)) return
-        runCatching {
-            val pushPath = "push/invite2-$tid.json"
-            if (existingSha(token, pushPath) != null) return   // 守望也会写同一份，幂等
-            val meta = buildJsonObject {
-                put("tid", tid)
-                put("ts", System.currentTimeMillis() / 1000)
-                put("how", "python3 desk.py join $tid")
-            }.toString()
-            if (existingSha(token, "work/invites/$tid.json") == null) {
-                putFile(token, "work/invites/$tid.json", meta)
-            }
-            val body = buildJsonObject {
-                put("by", "yuanbao")
-                put("t", System.currentTimeMillis() / 1000)
-                put("kind", "invite")
-                put("thread", tid)
-                put("text", invitePrompt(tid, token))
-            }.toString()
-            putFile(token, pushPath, body)
-            YuanbaoDiag.note("入职卡已生成：$tid")
-        }.onFailure { YuanbaoDiag.note("入职卡没写成：${it.javaClass.simpleName}") }
+        YuanbaoLifecycle.onOpened(tid)
     }
 
     /** 正文来自 InviteCard（从 invite_card.md 生成），和守望入职卡、兜底 md 逐字一致。 */
@@ -555,7 +536,9 @@ class YuanbaoRelayModel : StreamingChatModel {
         val store = ConversationStore(ctx)
         when (val cur = store.currentChat()) {
             is CurrentChat.Open -> cur.id
-            else -> "_legacy"
+            // 新建窗口那一瞬是 Fresh、后台任务轮也可能读不到 current：
+            // 用最近一次确定下来的窗口 id 兜住，别把同一窗口的消息甩进 _legacy
+            else -> YuanbaoLifecycle.lastOpenTid() ?: "_legacy"
         }
     }.getOrDefault("_legacy")
 
