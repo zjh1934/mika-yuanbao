@@ -319,7 +319,6 @@ class YuanbaoRelayModel : StreamingChatModel {
 
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ModelReply>>()
     // 一个对话只生成一次入职卡：别让几十轮逐步循环每轮都多打两次 GitHub GET
-    private val invited = ConcurrentHashMap.newKeySet<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http get() = ProviderStore.modelHttp
 
@@ -431,10 +430,10 @@ class YuanbaoRelayModel : StreamingChatModel {
         return t.take(16).ifBlank { "新对话" }
     }
 
-    /** 窗口创建时 Lifecycle 已经发过卡；这里只是进程重启/卡被清掉时的兜底。
-     *  同一个窗口只调一次，窗口里来来回回发多少句都不会再弹第二张。 */
+    /** 窗口创建时 Lifecycle 已经发过卡；这里只是首启无 token / 卡被清掉时的兜底。
+     *  去重放在 Lifecycle 里「写成功才算」，失败会重试，不会把卡永久吞掉。 */
     private fun ensureInvite(token: String, tid: String) {
-        if (tid.isBlank() || tid == "_legacy" || !invited.add(tid)) return
+        if (tid.isBlank() || tid == "_legacy") return
         YuanbaoLifecycle.onOpened(tid)
     }
 

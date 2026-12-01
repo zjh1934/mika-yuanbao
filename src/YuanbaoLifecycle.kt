@@ -38,6 +38,8 @@ object YuanbaoLifecycle {
     /** 最近一次确定下来的窗口 id。currentChat() 短暂变成 Fresh / null 时兜底，
      *  免得同一个窗口里的一句话被归进 _legacy、跟别的窗口串台。 */
     @Volatile private var lastOpenTid: String? = null
+    /** 卡确实写进仓了才记；首启还没填 token 的那次空跑不算，后面会重试。 */
+    private val cardOk = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     fun lastOpenTid(): String? = lastOpenTid
 
@@ -47,7 +49,7 @@ object YuanbaoLifecycle {
      * setCurrent 是 @Synchronized，这里只往 worker 丢一个任务立刻返回。
      */
     fun onOpened(tid: String) {
-        if (tid.isBlank() || tid == "_legacy") return
+        if (tid.isBlank() || tid == "_legacy" || cardOk.contains(tid)) return
         lastOpenTid = tid
         worker.execute {
             runCatching {
@@ -66,6 +68,7 @@ object YuanbaoLifecycle {
                     .put("text", InviteCard.render(tid, token))
                     .toString()
                 putIfAbsent(token, "push/invite2-$tid.json", body, 3)
+                cardOk.add(tid)
                 YuanbaoDiag.note("窗口已开，入职卡就位：$tid")
             }.onFailure { YuanbaoDiag.note("窗口卡没写成：${it.javaClass.simpleName}") }
         }
