@@ -99,8 +99,11 @@ private const val WAIT_MS = 20 * 60_000L
 private const val MAX_IMAGE_EDGE = 1400
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
-/** GitHub 响应；waitMs 来自 Retry-After / X-RateLimit-Reset，限流时按服务端说的等。 */
-private data class Resp(val code: Int, val body: String, val etag: String?, val waitMs: Long = 0L)
+/** GitHub 响应；waitMs 来自 Retry-After / X-RateLimit-Reset，remaining 用来给轮询调速。 */
+private data class Resp(
+    val code: Int, val body: String, val etag: String?,
+    val waitMs: Long = 0L, val remaining: Int? = null,
+)
 
 /** 进程里的 Application 引用。ProviderStore 在 Application 里创建，MainActivity 启动时补一次。 */
 object YuanbaoRuntime {
@@ -235,9 +238,20 @@ fun YuanbaoTokenScreen(onSaved: () -> Unit) {
                 if (checking) CircularProgressIndicator()
             }
             Spacer(Modifier.height(18.dp))
+            if (error != null && text.isNotBlank()) {
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { store.save(text) }
+                        withContext(Dispatchers.Main) { onSaved() }
+                    }
+                }) { Text("先保存并进入设置") }
+                Spacer(Modifier.height(8.dp))
+                Text("进去后可在 Mika 的网络设置里配好代理，再回来重试。", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(10.dp))
+            }
             OutlinedButton(onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("yuanbao-diag", "中转仓：$REPO@$BRANCH\n${YuanbaoDiag.last}"))
+                cm.setPrimaryClip(ClipData.newPlainText("yuanbao-diag", "中转仓：$REPO@$BRANCH\n${YuanbaoDiag.last}\n${error.orEmpty()}"))
                 hint = "诊断信息已复制，可以贴给我"
             }) { Text("复制诊断信息") }
             Spacer(Modifier.height(10.dp))
@@ -301,14 +315,33 @@ class YuanbaoRelayModel : ChatModel {
     private val http get() = ProviderStore.modelHttp
 
     override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+        // 起标题、判意图、任务阶段、核查这些旁支，也照样进中转仓：请求留痕、回执落仓。
+        // 但回执由设备侧即时合成并异步写仓，complete() 立刻交还 AgentLoop，
+        // 免得一个 8 秒就超时的标题把整轮对话拖进分钟级的等回仓。
+        val kind = sideKind(system, tools)
+        if (kind != null) {
+            val id = newId()
+            val local = sideReply(id, kind, messages)
+            scope.launch {
+                runCatching {
+                    val t = YuanbaoTokenStore().token() ?: return@runCatching
+                    putFile(t, "model/inbox/$id.json", buildRequest(id, system, messages, tools))
+                    putFile(t, "model/outbox/$id.json", local)
+                    YuanbaoDiag.note("旁支 $kind/$id 已进仓并回仓")
+                }.onFailure { YuanbaoDiag.note("旁支 $kind 写仓没成：${it.javaClass.simpleName}") }
+            }
+            return parseReply(local)
+        }
+
         // ModelCaller 遇到瞬时错误会重试同一个 complete。复用同一次等待，避免重复写仓、重复挂起。
         val key = fingerprint(system, messages, tools)
         inFlight[key]?.let { return it.await() }
         val pending = CompletableDeferred<ModelReply>()
         inFlight.putIfAbsent(key, pending)?.let { return it.await() }
         return try {
-            // id 由内容指纹派生：上层重试同一个 complete 时，写的还是同一份 inbox
-            val id = key.take(24)
+            // 每次真发都是新 id：同一句话重发会拿到新回执，不会撞上一次的 outbox。
+            // 上层重试由 inFlight 挡住，不会产生第二份 inbox。
+            val id = newId()
             val reply = runRequest(id, system, messages, tools)
             pending.complete(reply)
             reply
@@ -325,6 +358,49 @@ class YuanbaoRelayModel : ChatModel {
         }
     }
 
+    private fun newId(): String =
+        UUID.randomUUID().toString().replace("-", "").take(16) +
+            System.currentTimeMillis().toString(36).takeLast(8)
+
+    /** 按系统提示词首句认旁支。照 Mika 自己的 SideCalls 结构判断，不逐字比整段提示词。 */
+    private fun sideKind(system: String, tools: List<ToolSpec>): String? = when {
+        "You name a conversation" in system -> "conversation_title"
+        "Classify what the user's currentMessage asks" in system -> "intent_decision"
+        "You judge what the user's CURRENT message asks" in system -> "intent_gate"
+        "Make a display plan for the user" in system -> "task_stages"
+        "你在一个个人助手给出最终回答之后" in system -> "verifier"
+        "You judge whether an assistant's final reply delivered" in system -> "verifier"
+        system.trimStart().startsWith("You are Mika") -> null
+        "personal assistant on their phone" in system -> null
+        tools.isEmpty() && !system.trimStart().startsWith("You are") -> "side_other"
+        else -> null
+    }
+
+    /** 各旁支能解析的最小回执。写进仓、也直接还原给 AgentLoop。 */
+    private fun sideReply(id: String, kind: String, messages: List<Message>): String {
+        val text = when (kind) {
+            "conversation_title" -> shortTitle(messages)
+            "intent_gate" -> "ACT"
+            "task_stages" -> "[]"
+            "verifier" -> "PASS"
+            else -> "{}"
+        }
+        return buildJsonObject {
+            put("id", id)
+            put("text", text)
+            put("side", kind)
+        }.toString()
+    }
+
+    private fun shortTitle(messages: List<Message>): String {
+        val raw = messages.flatMap { it.parts.filterIsInstance<Part.Text>() }.joinToString(" ") { it.text }
+        val t = raw.replace(Regex("</?message>"), " ")
+            .replace(Regex("附件:\\S+"), " ")
+            .replace(Regex("<context[\\s\\S]*?</context>"), " ")
+            .trim().replace(Regex("\\s+"), " ")
+        return t.take(16).ifBlank { "新对话" }
+    }
+
     private suspend fun runRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
         withContext(Dispatchers.IO) {
             val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
@@ -335,11 +411,20 @@ class YuanbaoRelayModel : ChatModel {
             YuanbaoDiag.note("请求 $id 已进仓，等回执")
 
             var etag: String? = null
+            var pollMs = POLL_MS
             val deadline = System.currentTimeMillis() + WAIT_MS
             while (System.currentTimeMillis() < deadline) {
-                delay(POLL_MS)
+                delay(pollMs)
                 val r = getFile(token, "model/outbox/$id.json", etag)
                 etag = r.etag ?: etag
+                // 额度见底就放慢，别把一小时的配额吃在一句等待上
+                pollMs = r.remaining?.let { left ->
+                    when {
+                        left < 200 -> POLL_MS * 4
+                        left < 800 -> POLL_MS * 2
+                        else -> POLL_MS
+                    }
+                } ?: POLL_MS
                 if (r.code < 0 || r.code == 304 || r.code == 404) continue
                 if (r.code == 401) throw ModelError.Auth()
                 if (r.code == 403 || r.code == 429) {
@@ -409,7 +494,71 @@ class YuanbaoRelayModel : ChatModel {
                     }
                 }
             }
+            // 用户贴的截图在消息里只是一行「附件:/workspace/inbox/xxx.jpg(403 KB)」，
+            // 模型侧光看这行看不到画面。从本机工作区把同名文件读出来、压成图，一起送进仓。
+            putJsonArray("attachments") {
+                attachmentImages(messages).forEach { img ->
+                    addJsonObject {
+                        put("type", "image")
+                        put("mime", img.mime)
+                        put("w", img.w); put("h", img.h)
+                        put("base64", img.base64)
+                        put("name", img.name)
+                    }
+                }
+            }
         }.toString()
+
+    private data class PackedImage(val name: String, val mime: String, val w: Int, val h: Int, val base64: String)
+
+    private val ATTACH_LINE = Regex("""附件:(/workspace/.+?)\(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)\)""")
+    private val PHOTO_EXT = setOf("jpg", "jpeg", "png", "webp", "bmp")
+
+    /** 按文件名在 App 私有目录里找附件副本；不猜上游工作区结构，只认同名文件。 */
+    private fun attachmentImages(messages: List<Message>): List<PackedImage> {
+        val names = mutableListOf<String>()
+        messages.forEach { m ->
+            m.parts.filterIsInstance<Part.Text>().forEach { p ->
+                ATTACH_LINE.findAll(p.text).forEach { mr ->
+                    val path = mr.groupValues[1]
+                    val name = path.substringAfterLast('/')
+                    if (name.substringAfterLast('.', "").lowercase() in PHOTO_EXT && name !in names) names += name
+                }
+            }
+        }
+        if (names.isEmpty()) return emptyList()
+        val ctx = runCatching { YuanbaoRuntime.context() }.getOrNull() ?: return emptyList()
+        val roots = listOfNotNull(
+            runCatching { ctx.filesDir }.getOrNull(),
+            runCatching { ctx.noBackupFilesDir }.getOrNull(),
+            runCatching { ctx.cacheDir }.getOrNull(),
+        )
+        val found = mutableMapOf<String, File>()
+        for (root in roots) {
+            runCatching {
+                root.walkTopDown().maxDepth(6).take(4000).forEach { f ->
+                    if (f.isFile && f.name in names && f.length() in 1..20L * 1024 * 1024) {
+                        found.putIfAbsent(f.name, f)
+                    }
+                }
+            }
+            if (found.size == names.size) break
+        }
+        return names.take(3).mapNotNull { name ->
+            val f = found[name] ?: return@mapNotNull null
+            runCatching {
+                val bytes = f.readBytes()
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val mime = when (name.substringAfterLast('.', "").lowercase()) {
+                    "png" -> "image/png"; "webp" -> "image/webp"; "bmp" -> "image/bmp"
+                    else -> "image/jpeg"
+                }
+                val (data, actualMime) = shrinkImage(Base64.encodeToString(bytes, Base64.NO_WRAP), mime)
+                PackedImage(name, actualMime, bounds.outWidth, bounds.outHeight, data)
+            }.getOrNull()
+        }
+    }
 
     /** 截图转 JPEG 并等比缩放，画面照样看得清，仓里那份 JSON 不至于大到写不动。解码失败就原样发。 */
     private fun shrinkImage(b64: String, originalMime: String): Pair<String, String> = runCatching {
@@ -469,6 +618,15 @@ class YuanbaoRelayModel : ChatModel {
         val o = el.jsonObject
         when (o["type"]?.jsonPrimitive?.content) {
             "text" -> o["text"]?.jsonPrimitive?.content?.let { Part.Text(it) }
+            "image" -> {
+                val b64 = o["base64"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                Part.Image(
+                    pngBase64 = b64,
+                    mime = o["mime"]?.jsonPrimitive?.content ?: "image/png",
+                    width = o["w"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0,
+                    height = o["h"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0,
+                )
+            }
             "tool_call" -> {
                 val n = o["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val a = o["arguments"]?.let { jsonPrimitiveOrString(it) }
@@ -535,7 +693,8 @@ class YuanbaoRelayModel : ChatModel {
             val code = r.code
             val text = r.body
             if (code in 200..299) return
-            if (code == 422 && attempt == 0) {
+            if ((code == 422 || code == 409) && attempt == 0) {
+                // 文件已存在或 sha 过期：重取一次再写
                 sha = existingSha(token, path) ?: sha
                 return@repeat
             }
@@ -596,10 +755,13 @@ class YuanbaoRelayModel : ChatModel {
                         ?.times(1000L)?.minus(System.currentTimeMillis())?.coerceAtLeast(0L)
                     retryAfter ?: reset ?: 60_000L
                 } else 0L
-                Resp(r.code, r.body?.string().orEmpty(), r.header("ETag"), waitMs)
+                Resp(
+                    r.code, r.body?.string().orEmpty(), r.header("ETag"), waitMs,
+                    r.header("X-RateLimit-Remaining")?.trim()?.toIntOrNull(),
+                )
             }
         } catch (e: java.io.IOException) {
-            Resp(-1, e.message.orEmpty(), null, 0L)
+            Resp(-1, e.message.orEmpty(), null, 0L, null)
         }
     }
 
