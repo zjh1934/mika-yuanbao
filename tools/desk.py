@@ -20,6 +20,9 @@
     python3 desk.py say '……'           # 主动插一句话（带 thread，落到我这个对话）
     python3 desk.py daemon             # 后台常驻盯新轮次
 
+**不抢单。** 一个 Mika 对话只服务一个打工对话。`join <tid>` 里的 tid 是 APP 直接给到那个 Mika 对话里的，
+不需要 threads 列表、不需要抢 unclaimed；claim 一旦写入谁都不能覆盖，只有 release 能解。
+
 **你不是计件工。** 交完一轮继续在岗等下一轮：Mika 每步工具结果回来会开新的 rid，
 守望自动把它顶成同一对话的下一轮。一个复杂任务本来就是多轮、多段、多回执。
 **但你只服务你认领的那一个 Mika 对话** —— 别的对话由别的打工对话负责，互不串台。
@@ -43,6 +46,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -52,7 +56,8 @@ REPO = "zjh1934/yuanbao-phone-relay"
 BRANCH = "relay"
 THREADS = "threads"                 # threads/<tid>/next_round.json 等
 CLAIMS = "work/claims"              # work/claims/<tid>.json：谁先写谁拥有
-UNCLAIMED = "work/unclaimed.json"   # 守望列出所有「有活但没人认领」的对话
+UNCLAIMED = "work/unclaimed.json"   # 只看，不抢
+INVITES = "work/invites"            # 每个 Mika 对话一份入职卡（APP/守望生成，带 tid）
 LIVE = "work/live.md"
 STOP = "work/STOP.json"
 PUSH = "push"
@@ -216,36 +221,62 @@ def cmd_threads():
         print("  %-28s %-22s 待办 %s  当前 rid %s" %
               (tid[:28], cur, pending, (nxt or {}).get("rid", "无")[:12]))
     print("\n  还空着的对话：%s" % (", ".join(free) or "无"))
-    print("\n  认领：python3 desk.py claim [thread]")
+    print("\n  直连：python3 desk.py join <tid>（tid 在 Mika 入职卡上）")
+
+
+def cmd_join(arg=None):
+    """直连一个 Mika 对话：claim 只新建、绝不覆盖；已被别人服务就明确回，不抢。"""
+    tid = arg
+    if not tid:
+        print("用法：python3 desk.py join <tid>")
+        print("tid 在 Mika 那个对话里——APP 会自动插一条「入职卡」气泡，整块复制就能看到。")
+        print("也可以：python3 desk.py invites 看当前待绑定的对话。")
+        return
+    tid = re.sub(r'[^A-Za-z0-9_.-]', '_', tid)[:64]
+    c = claim_of(tid)
+    if c and c.get("by") != SELF:
+        print("✗ 对话 %s 已由 %s 服务，我不抢。" % (tid[:20], c.get("by", "?")[:20]))
+        print("  去 Mika 再起一个新对话，复制那边自动给的新入职卡（tid 不同），再 join。")
+        return
+    if not c:
+        ok, msg = put_new("%s/%s.json" % (CLAIMS, tid),
+                          json.dumps({"by": SELF, "thread": tid, "ts": int(time.time())},
+                                     ensure_ascii=False, indent=2),
+                          "desk join " + tid[:20])
+        if not ok:
+            # 并发下别人先写了：读回确认，不是自己就退，不覆盖
+            c = claim_of(tid)
+            if not c or c.get("by") != SELF:
+                print("✗ 没抢到：%s（已有 %s）" % (msg, (c or {}).get("by", "无")))
+                return
+    json.dump({"thread": tid, "by": SELF, "ts": int(time.time())},
+              open(WHO, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("✓ 已直连对话 %s。从此只服务它，不抢别人的。" % tid)
+    print("  下一步：python3 desk.py read")
 
 
 def cmd_claim(arg=None):
-    tid = arg
-    if not tid:
-        t = text_of(UNCLAIMED)
+    """兼容旧命令：带 tid 等同 join；不带参数不再抢单。"""
+    if arg:
+        return cmd_join(arg)
+    print("现在不抢单了。用 python3 desk.py join <tid>，tid 在 Mika 对话里那条入职卡上。")
+
+
+def cmd_invites():
+    c, listing = req(INVITES)
+    rows = [x["name"] for x in listing if isinstance(listing, list)
+            and x["name"].endswith(".json")] if c == 200 else []
+    print("=== 待绑定的 Mika 对话（在 Mika 里复制入职卡拿 tid）===")
+    for n in sorted(rows):
+        t = text_of(INVITES + "/" + n)
         try:
-            free = (json.loads(t) if t else {}).get("threads", [])
+            o = json.loads(t) if t else {}
         except Exception:
-            free = []
-        if not free:
-            print("现在没有空着的对话。python3 desk.py threads 看全貌。")
-            return
-        tid = free[0]
-    c = claim_of(tid)
-    if c and c.get("by") != SELF:
-        print("✗ %s 已经被 %s 认领了。另选一个：python3 desk.py threads" % (tid, c.get("by", "?")[:16]))
-        return
-    ok, msg = put_new("%s/%s.json" % (CLAIMS, tid),
-                      json.dumps({"by": SELF, "thread": tid, "ts": int(time.time())},
-                                 ensure_ascii=False, indent=2),
-                      "desk claim " + tid[:20])
-    if not ok and (claim_of(tid) or {}).get("by") != SELF:
-        print("✗ 没抢到：%s" % msg)
-        return
-    json.dump({"thread": tid, "by": SELF, "ts": int(time.time())},
-              open(WHO, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print("✓ 已认领对话 %s。从此你只服务它。" % tid)
-    print("  下一步：python3 desk.py read")
+            o = {}
+        cl = claim_of(n[:-5])
+        print("  %s | %s | %s" % (n[:-5][:24], "已绑定 " + str((cl or {}).get("by", ""))[:16] if cl else "空着", (o.get("user") or "")[:40]))
+    if not rows:
+        print("  （还没有。去 Mika 发一句话，APP 会自动生成）")
 
 
 def cmd_read():
@@ -524,6 +555,10 @@ def main():
     cmd, rest = sys.argv[1], sys.argv[2:]
     if cmd == "threads":
         cmd_threads()
+    elif cmd == "invites":
+        cmd_invites()
+    elif cmd == "join" and rest:
+        cmd_join(rest[0])
     elif cmd == "claim":
         cmd_claim(rest[0] if rest else None)
     elif cmd == "read":
