@@ -1,32 +1,40 @@
-name: Build debug APK (no secrets needed)
+name: Build Mika Yuanbao APK
 
-# 阶段一用：debug 包用 Android 默认 debug keystore，不需要任何 Secrets。
-# 先验证整条构建链路能通、让你能装上真机看 Mika 本体。
+# 固定包名 + 固定签名 → 以后每次更新直接覆盖安装，不用卸载、不丢数据。
+# 打 tag 或手动触发时可顺手发布到 Releases（手机浏览器直接下载，不用登录 Actions）。
 on:
   workflow_dispatch:
     inputs:
+      make_release:
+        description: '是否发布到 Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release tag'
+        required: false
+        default: 'v0.1.0-yuanbao'
       upstream_ref:
         description: 'Mika 上游 commit / tag'
         required: false
         default: '834f331afdd5f4d3e063da2fb49d13a3dac8fac7'
   push:
-    branches: [main]
-    paths: ['.github/workflows/build-debug.yml']
+    tags: ['v*']
+
+permissions:
+  contents: write
 
 concurrency:
-  group: build-debug-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  debug:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v4
 
-      # 公开仓，直接 clone；不用 actions/checkout 跨仓（它默认用 GITHUB_TOKEN，
-      # 只能访问本仓，跨仓会失败）。
       - name: Fetch Mika upstream (pinned)
         env:
           UPSTREAM_REF: ${{ inputs.upstream_ref || '834f331afdd5f4d3e063da2fb49d13a3dac8fac7' }}
@@ -38,15 +46,62 @@ jobs:
           git checkout FETCH_HEAD
           echo "upstream HEAD = $(git rev-parse --short HEAD)"
 
-      - name: Stage our overlay (resources only; chat wire-up is next)
+      - name: Stage overlay + signing
         run: |
           set -e
-          mkdir -p upstream/companions/yuanbao-chat-bus
+          mkdir -p upstream/companions/yuanbao-chat-bus upstream/plugins
           cp -r bridge/* upstream/companions/yuanbao-chat-bus/
-          mkdir -p upstream/plugins
           cp -r plugins/com.mika.yuanbao-chat upstream/plugins/
+          cp -r signing upstream/signing
           cp docs/装好之后填什么.md upstream/YUANBAO_SETUP.md
-          echo "overlay staged: $(git -C upstream rev-parse --short HEAD 2>/dev/null || echo pinned)"
+          echo "overlay staged"
+
+      - name: Pin applicationId + signing + version (THE important step)
+        env:
+          RUN_NO: ${{ github.run_number }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os, re
+          p = 'upstream/app/build.gradle.kts'
+          s = open(p, encoding='utf-8').read()
+          n = int(os.environ['RUN_NO'])
+
+          # 1) 固定 applicationId：沿用上游，永不修改。
+          #    改包名会让覆盖安装失败，且上游有硬编码包名/FileProvider authority 的风险。
+          assert 'applicationId = "com.wangzan101.mika"' in s, 'upstream applicationId changed - review before pinning'
+          s = s.replace('applicationId = "com.wangzan101.mika"',
+                        'applicationId = "com.wangzan101.mika" // PINNED: 元宝版固定包名，永不修改（覆盖安装前提）', 1)
+
+          # 2) 固定签名：不用 AGP 每次 runner 新生成的 debug.keystore
+          injected = '''
+          // ---- yuanbao: 固定签名（覆盖安装不卸载、不丢数据） ----
+          val yuanbaoSigning = java.util.Properties().apply {
+              rootProject.file("signing/keystore.properties").inputStream().use { load(it) }
+          }
+          '''
+          s = s.replace('android {\n', injected + '\nandroid {\n', 1)
+          s = s.replace('android {\n', '''android {
+    signingConfigs {
+        create("yuanbao") {
+            storeFile = rootProject.file(yuanbaoSigning.getProperty("storeFile"))
+            storePassword = yuanbaoSigning.getProperty("storePassword")
+            keyAlias = yuanbaoSigning.getProperty("keyAlias")
+            keyPassword = yuanbaoSigning.getProperty("keyPassword")
+            storeType = yuanbaoSigning.getProperty("storeType")
+        }
+    }
+''', 1)
+          s = s.replace('buildTypes {\n',
+                        'buildTypes {\n        getByName("debug") { signingConfig = signingConfigs.getByName("yuanbao") }\n', 1)
+
+          # 3) 版本：versionCode 单调递增，versionName 带 -yuanbao.N 便于关于页识别
+          s = re.sub(r'versionCode = \d+', f'versionCode = {10000 + n}', s, count=1)
+          s = re.sub(r'versionName = "[^"]+"', f'versionName = "0.1.52-yuanbao.{n}"', s, count=1)
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('patched:', [l.strip() for l in s.splitlines() if 'PINNED' in l or 'versionCode' in l or 'versionName' in l])
+          PY
 
       - uses: actions/setup-java@v4
         with:
@@ -68,23 +123,43 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleDebug --stacktrace --no-daemon
 
-      - name: Locate APK
+      - name: Locate APK + checksum
         id: apk
         run: |
           set -e
           APK=$(find upstream/app/build/outputs/apk -name '*.apk' | head -1)
           test -n "$APK" || { echo "::error::no apk produced"; exit 1; }
+          sha256sum "$APK" > "$APK.sha256"
           echo "path=$APK" >> "$GITHUB_OUTPUT"
-          ls -lh "$APK"
+          echo "sum=$(cut -d' ' -f1 < "$APK.sha256")" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"; cat "$APK.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: mika-yuanbao-debug
-          path: ${{ steps.apk.outputs.path }}
+          path: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.path }}.sha256
           retention-days: 14
+
+      - name: Publish Release
+        if: inputs.make_release == 'true' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: Mika 元宝版 ${{ inputs.release_tag || github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: true
+          files: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.path }}.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
         run: |
           echo "### 出包完成" >> $GITHUB_STEP_SUMMARY
-          echo "阶段一 debug 包已生成，去 Actions 页下载 artifact \`mika-yuanbao-debug\`。" >> $GITHUB_STEP_SUMMARY
-          echo "会话通道接线（聊天入口 → 中转仓）是下一步，本包先验证构建链路与真机安装。" >> $GITHUB_STEP_SUMMARY
+          echo "- 包名：\`com.wangzan101.mika\`（固定，永不改）" >> $GITHUB_STEP_SUMMARY
+          echo "- 签名：固定 PKCS12，SHA256 \`${{ steps.apk.outputs.sum }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- 覆盖安装：直接装新 APK，不卸载、不丢无障碍授权与配对" >> $GITHUB_STEP_SUMMARY

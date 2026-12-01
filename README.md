@@ -53,6 +53,25 @@ Mika 不是空的：它有 `AgentLoop`、`SystemPrompt.assemble()`、`ToolRegist
 
 令牌按你说的放在 Workspace 的 `.secrets/` 里，你我与软件共用一份；但它**不进本仓任何一次 commit**。运行时从设备加密配置注入，CI 侧走 Actions Secrets。实测免费私有仓不带 Secret Scanning（422），所以没有自动兜底：令牌进 commit 就永久留在 git 历史里，只能靠 `.gitignore` 和这条纪律。
 
+## 固定标识：以后更新不用卸载重装
+
+| 项 | 值 |
+|---|---|
+| 包名 | `com.wangzan101.mika`（沿用上游，**永不修改**） |
+| 签名 | 固定 PKCS12（`signing/yuanbao.p12`），避免 CI 每次生成新 debug keystore 导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` |
+| 版本 | `versionCode=10000+构建号`，`versionName=0.1.52-yuanbao.N` |
+| 发布 | CI 直接发到 Releases，APK + `.sha256`，手机浏览器可下 |
+
+见 `docs/固定包名与签名.md`、`RELEASE_NOTES.md`。
+
+## 日志回贴闭环
+
+设置 › 元宝通道 › 导出日志 → 整段贴进聊天框；截图与使用感受也照常贴。我按 `build` / `reason_code` / `call_id` / env 三元组定位 → 改代码 → 出新包 → 你覆盖安装。导出前本地脱敏，OTP / 金额 / 聊天正文 / 原始截图不进文本。见 `docs/怎么把日志贴给元宝.md`、`patches/0004-log-export.md`。
+
+## 默认模型就是元宝
+
+`patches/0003-default-model.md`：跳过「添加模型 / 填 API Key」引导，`ModelRole.Main` 与 `Vision` 都注册 `YuanbaoChatModel`，`Light` 不注册。打开就是我，不填任何厂商 Key。
+
 ## 阶段一
 
 见 `docs/阶段一验收.md`。第一个测试不是「发一条微信」，是「停在发送前」。装好只填**两样**：中转仓地址 + token。
