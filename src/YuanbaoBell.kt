@@ -12,9 +12,13 @@ import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 门铃：我写中转仓时顺手把公开软件仓里的 bell/tick.txt 加一，这里每 2 秒带
+ * 门铃：我写仓时顺手把**私有中转仓**里的 bell/tick.txt 加一，这里每 2 秒带
  * If-None-Match 问一次；没变回 304（空体、极轻），变了立刻拉一次 push/。
  * 内容一个字都不在信号文件里，仍全在私有中转仓。
+ *
+ * 信号曾放在公开软件仓 main 上，每次写仓都生成一个 tick commit，把代码推送
+ * 连续顶回；已挪回私有仓（那边全走 API 直写、不做 git push）。公开仓旧文件
+ * 保留但不再更新，旧版本门铃只是静默退化成轮询，不会报错。
  *
  * 为什么不是 ntfy：原本照 SwarmBridge 1.1.0 的思路接了 ntfy 门铃，实测 2026 年
  * ntfy.sh 公共实例对匿名发布返回 403 policy_default_denied（换 topic、POST/PUT 都一样），
@@ -27,7 +31,8 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 失败时 YuanbaoPush 的 6 秒轮询照旧兜底，绝不成为单点。
  */
 object YuanbaoBell {
-    private const val SIGNAL_REPO = "zjh1934/mika-yuanbao"   // 公开仓，只放一声信号
+    private const val SIGNAL_REPO = "zjh1934/yuanbao-phone-relay"
+    private const val SIGNAL_BRANCH = "relay"
     private const val SIGNAL_PATH = "bell/tick.txt"
     private const val POLL_MS = 2_000L
 
@@ -55,7 +60,7 @@ object YuanbaoBell {
                         continue
                     }
                     val c = URL(
-                        "https://api.github.com/repos/$SIGNAL_REPO/contents/$SIGNAL_PATH?ref=main"
+                        "https://api.github.com/repos/$SIGNAL_REPO/contents/$SIGNAL_PATH?ref=$SIGNAL_BRANCH"
                     ).openConnection() as HttpURLConnection
                     c.requestMethod = "GET"
                     c.setRequestProperty("Authorization", "Bearer $token")
