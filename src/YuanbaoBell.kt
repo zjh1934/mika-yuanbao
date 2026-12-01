@@ -9,6 +9,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 门铃：我写中转仓时顺手把公开软件仓里的 bell/tick.txt 加一，这里每 2 秒带
@@ -32,8 +33,13 @@ object YuanbaoBell {
 
     @Volatile private var started = false
 
+    /** 每响一次 +1。等回执的循环拿它当「可以提前醒」的信号，比死等 15 秒快得多。 */
+    @Volatile private var tickSeq = 0L
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
+
     @Synchronized
     fun start(context: Context, onDing: () -> Unit) {
+        listeners.add(onDing)
         if (started) return
         started = true
         val app = context.applicationContext
@@ -72,7 +78,7 @@ object YuanbaoBell {
                         code == 200 -> {
                             etag = next
                             YuanbaoDiag.note("门铃响了一声，立刻拉仓")
-                            onDing()
+                            fire()
                         }
                         code == 401 || code == 403 -> {
                             YuanbaoDiag.note("门铃鉴权失败 $code，退回轮询")
@@ -86,6 +92,30 @@ object YuanbaoBell {
                 }
                 delay(if (backoff > POLL_MS) backoff else POLL_MS)
             }
+        }
+    }
+
+    /** 一声「叮」：序号 +1，并叫醒所有订阅者（push 拉取、等回执的循环）。 */
+    fun fire() {
+        tickSeq++
+        listeners.forEach { cb ->
+            try {
+                cb()
+            } catch (e: Throwable) {
+                YuanbaoDiag.note("门铃回调异常 ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * 可被门铃打断的等待：没响就最多等 [ms]，响了立刻返回让调用方去查仓。
+     * 分段小睡而不是一整段 delay —— 这是「写好了屏幕却不动」那 15 秒的修法。
+     */
+    suspend fun waitTick(ms: Long) {
+        val start = System.currentTimeMillis()
+        val seen = tickSeq
+        while (System.currentTimeMillis() - start < ms && tickSeq == seen) {
+            delay(200L)
         }
     }
 }

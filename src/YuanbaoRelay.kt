@@ -94,7 +94,7 @@ const val YUANBAO_PROVIDER_ID = "yuanbao-relay"
 private const val REPO = "zjh1934/yuanbao-phone-relay"
 private const val BRANCH = "relay"
 private const val API = "https://api.github.com/repos/$REPO/contents"
-private const val POLL_MS = 15_000L
+private const val POLL_MS = 4_000L
 private const val WAIT_MS = 20 * 60_000L
 private const val MAX_IMAGE_EDGE = 1400
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
@@ -423,7 +423,9 @@ class YuanbaoRelayModel : ChatModel {
             var pollMs = POLL_MS
             val deadline = System.currentTimeMillis() + WAIT_MS
             while (System.currentTimeMillis() < deadline) {
-                delay(pollMs)
+                // 门铃一响就提前醒去查回执；没响才按 pollMs 等（限流时自动放慢）。
+                // 之前是死等 15 秒，回执早写好了屏幕却一直不动，就是这里。
+                YuanbaoBell.waitTick(pollMs)
                 val r = getFile(token, "model/outbox/$id.json", etag)
                 etag = r.etag ?: etag
                 // 额度见底就放慢，别把一小时的配额吃在一句等待上
