@@ -318,6 +318,14 @@ class YuanbaoRelayModel : StreamingChatModel {
     )
 
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ModelReply>>()
+    /**
+     * 轮次流水号。Mika 一句话会连续/并发发起好几轮 complete()（派活、收尾、
+     * 真正点屏幕、每步工具结果回来再一轮）。旧版全部写同一份 next_round.json，
+     * 后写覆盖先写，并发带 sha 的 PUT 还会 409 把某一轮整个打断 ——
+     * 34 工具的后台执行轮直接丢在仓外，打工对话自然「等两分钟没动静」。
+     * 改成每轮只新建 rounds/<seq>-<rid>.json，绝不覆盖、绝不互相踩。
+     */
+    private val roundSeq = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis() * 1000L)
     // 一个对话只生成一次入职卡：别让几十轮逐步循环每轮都多打两次 GitHub GET
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http get() = ProviderStore.modelHttp
@@ -461,17 +469,19 @@ class YuanbaoRelayModel : StreamingChatModel {
             YuanbaoDiag.note("本轮工具字典 [${tools.joinToString { it.name }}]")
             YuanbaoDiag.note("请求 $id 写入中（messages=${messages.size}, tools=${tools.size}）")
 
-            putFile(token, "model/inbox/$id.json", request)
-            // 打工对话直接读这一份，守望不再高频扫仓 —— 高频轮询 + PAT 才是配额/风控的根源。
-            // 一个窗口一份 next_round，窗口里来来回回多少句、多少件活都覆盖成最新一轮；
-            // 消息本体仍是每 rid 一个文件、只新建不覆盖。
+            // 只新建：同一轮重试不会覆盖，也不会和别的并发轮次撞 409。
+            putNewFile(token, "model/inbox/$id.json", request)
+            // append-only 轮次流水：每轮一个独立文件，打工对话按序取未回执的那一轮。
+            // 绝不写「单份 next_round.json」—— 那是上一版丢轮次的根因。
             runCatching {
                 val tid = currentThread()
+                val seq = roundSeq.getAndIncrement()
                 val base = Json.parseToJsonElement(request).jsonObject
                 val page = buildJsonObject {
                     base.forEach { (k, v) -> put(k, v) }
                     put("rid", id)
                     put("thread", tid)
+                    put("seq", seq)
                     put("task_step", 1)
                     put("user", lastUserText(messages))
                     put("claimed", false)
@@ -484,8 +494,8 @@ class YuanbaoRelayModel : StreamingChatModel {
                         put("step", 1)
                     })
                 }.toString()
-                putFile(token, "threads/$tid/next_round.json", page)
-            }.onFailure { YuanbaoDiag.note("下一轮写仓没成：${it.javaClass.simpleName}") }
+                putNewFile(token, "threads/$tid/rounds/%020d-%s.json".format(seq, id), page)
+            }.onFailure { YuanbaoDiag.note("轮次写仓没成：${it.javaClass.simpleName}") }
             YuanbaoDiag.note("请求 $id 已进仓，等回执")
 
             var etag: String? = null
@@ -843,7 +853,29 @@ class YuanbaoRelayModel : StreamingChatModel {
     }
 
     /** PUT 前先探一次：文件已存在时 GitHub 要求带 sha，否则 422。 */
-    private fun putFile(token: String, path: String, content: String) {
+    /**
+     * 只新建，不覆盖。轮次流水靠它保证并发安全：两个 complete() 同时写不同路径，
+ * 谁也不会踩谁；万一撞了同名（重试同一 rid），409 当「已存在」直接跳过。
+ * 旧 putFile 带 sha 更新，并发写同一份 next_round.json 时 409 会抛异常，
+ * 把整轮 runRequest 打断 —— 34 工具那一轮就是这么丢的。
+ */
+private fun putNewFile(token: String, path: String, content: String) {
+    val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    val body = buildJsonObject {
+        put("message", "yuanbao: $path")
+        put("content", encoded)
+        put("branch", BRANCH)
+    }.toString()
+    repeat(3) { attempt ->
+        val r = call(token, path, "PUT", body)
+        if (r.code in 200..299) return
+        if (r.code == 409 || r.code == 422) return   // 已存在 = 幂等跳过
+        if (attempt == 2) YuanbaoDiag.note("轮次只新建没成：${r.code} $path")
+        Thread.sleep(300L * (attempt + 1))
+    }
+}
+
+private fun putFile(token: String, path: String, content: String) {
         val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         var sha: String? = existingSha(token, path)
         repeat(2) { attempt ->

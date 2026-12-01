@@ -25,6 +25,7 @@ FORBIDDEN = [
     '一段一段贴 JSON', '每轮把那段 JSON 贴给你', '回一段 JSON 给我',
     '把这个对话交给', '整块复制贴过去', '交给一个新对话',
     'export ', 'Authorization: Bearer', 'ghp_', '建议', '撤销',
+    '前台轮', '后台执行轮', '前台那一轮', '派下去之后',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
 if bad:
@@ -37,7 +38,8 @@ MUST = [
     'py_compile', 'head -40', '一批接一批',
     '同一个 tid', '来来回回', '不用换卡', '另开一个窗口',
     'raw.githubusercontent.com', '.yuanbao_auth',
-    'desk.py wait', '整段换掉', 'read 出来的那一份', '重新贴一遍',
+    'desk.py wait', 'read 出来的那一份', '重新贴一遍',
+    '每一轮都是要在手机上干活的', '按序来', '不存在',
 ]
 miss = [w for w in MUST if w not in TPL]
 if miss:
@@ -87,16 +89,18 @@ md = ('# 新对话入职提示词（v0.10 · 三端同源）\n\n'
       '零凭据、零 REST 配额\n'
       '- 写：只有 `desk.py write` 交回执用凭据，凭据由 `init` 存本地 `.yuanbao_auth`\n'
       '- 中转仓公开；仓里不留任何明文凭据（公开仓历史已重建）\n'
-      '- 守望不再扫 inbox：APP 直接写 `threads/<tid>/next_round.json`，'
-      '守望只做 5 分钟一次的删除清理\n\n'
+      '- 守望不再扫 inbox：APP 每轮只新建 `threads/<tid>/rounds/<seq>-<rid>.json`，'
+      'append-only 不覆盖；打工对话按序取未回执的轮次\n'
+      '- 守望只做低频删除清理\n\n'
       '## 三端对齐\n\n'
       '- 删掉一个 Mika 窗口 → 仓里那个 tid 的 thread / 入职元信息 / 请求 / 回执 / 流水全清\n'
       '- 新建窗口（加号、右上角、其他入口都走 `newConversation()`）→ 本地直接弹卡\n'
       '- 一个窗口来来回回多少句、多少件活，都是同一个 tid，不换卡\n'
       '- 入职单 / 中转仓 / APP 用同一份 invite_card.md 生成，逐字一致\n\n'
       '## 多轮活\n\n'
-      '工具结果全文进下一轮 `read`（控件树 ref、snapshotId、截图落盘），'
-      '办成了回不带 `tool_call` 的纯文字收尾。\n')
+      'Mika 一句话会连着/并发来好几轮，每轮一个独立文件，按序处理不丢。'
+      '工具结果全文进下一轮 `read`（控件树 ref、snapshotId、截图落盘）。'
+      '事没办完就出 `tool_call`，办成了才回不带 `tool_call` 的纯文字收尾。\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
 print('  [ok] %s (%d B)' % (out_md.name, len(md.encode())))
