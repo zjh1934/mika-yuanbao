@@ -46,20 +46,16 @@ jobs:
           git checkout FETCH_HEAD
           echo "upstream HEAD = $(git rev-parse --short HEAD)"
 
-      - name: Stage overlay + signing
+      - name: Stage signing
         run: |
           set -e
-          mkdir -p upstream/companions/yuanbao-chat-bus upstream/plugins
-          cp -r bridge/* upstream/companions/yuanbao-chat-bus/ || true
-          cp -r plugins/com.mika.yuanbao-chat upstream/plugins/
           cp -r signing upstream/signing
-          cp src/YuanbaoRelay.kt upstream/app/src/main/java/com/wangzan101/mika/settings/YuanbaoRelay.kt
-          echo "overlay staged"
+          echo "signing staged"
 
-      - name: Apply in-app Yuanbao patch (no user setup needed)
+      - name: Apply in-app Yuanbao patch
         run: python3 scripts/apply_yuanbao_patch.py
 
-      - name: Pin applicationId + signing + version (THE important step)
+      - name: Pin applicationId + signing + version
         env:
           RUN_NO: ${{ github.run_number }}
         run: python3 scripts/pin_build.py
@@ -129,7 +125,9 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Mika 元宝版 ${{ inputs.release_tag || github.ref_name }}
-          body_path: RELEASE_NOTES.md
+          body: |
+            固定包名 `com.wangzan101.mika` 与固定签名，新版直接覆盖安装。
+            装好后填一次中转仓 token，即可在 Mika 聊天框里使用。
           draft: false
           prerelease: true
           files: |
@@ -141,6 +139,6 @@ jobs:
       - name: Summary
         run: |
           echo "### 出包完成" >> $GITHUB_STEP_SUMMARY
-          echo "- 包名：\`com.wangzan101.mika\`（固定，永不改）" >> $GITHUB_STEP_SUMMARY
+          echo "- 包名：\`com.wangzan101.mika\`（固定）" >> $GITHUB_STEP_SUMMARY
           echo "- 签名：固定 PKCS12，SHA256 \`${{ steps.apk.outputs.sum }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- 覆盖安装：直接装新 APK，不卸载、不丢无障碍授权与配对" >> $GITHUB_STEP_SUMMARY
+          echo "- 覆盖安装：直接装新 APK，保留无障碍授权与配对" >> $GITHUB_STEP_SUMMARY

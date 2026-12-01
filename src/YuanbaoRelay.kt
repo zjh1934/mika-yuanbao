@@ -1,57 +1,78 @@
-// Mika 元宝版 · 内置接线（编译进 APK，用户不碰任何配置）
+// Mika 元宝版 · 内置接线
 //
-// 做四件事：
-//  1) ensureYuanbao() 在 ProviderStore 启动后注入一个「元宝（中转仓）」主模型，红字 banner 自然消失；
-//  2) YuanbaoRelayModel 实现 ChatModel：把 complete() 的入参写 model/inbox/，挂起等元宝把
-//     ModelCallReply 写回 model/outbox/，还原成 ModelReply 交还 Agent Loop。聊天与干活是同一次调用；
-//  3) YuanbaoTokenStore 用 Mika 现成的 KeystoreKeyCipher 把那把 GitHub token 加密存本机；
-//  4) YuanbaoTokenScreen 是首启唯一一次拦截：没 token 就弹一个输入框，填完 recreate()，以后不再拦。
+// 这一层把 Mika 的 ChatModel 槽位接到中转仓：
+//   AgentLoop → complete(system, messages, tools)
+//     → 把这一轮完整上下文（含截图）写成 model/inbox/<id>.json
+//     → 挂起等元宝把回复写进 model/outbox/<id>.json
+//     → 还原成 ModelReply(parts, stopReason, usage) 交还 AgentLoop
 //
-// 不填任何模型厂商 API Key、不部署本地看图模型、不起 Termux、不配自定义服务商。
-// 真实签名已核对：Messages.kt / ModelError.kt / ProviderTypes.kt / ProviderStore.kt（HEAD 834f331）。
+// 聊天、规划、工具调用、收尾是同一个脑子；Mika 侧不配置任何服务商，用户只填一次 token。
 
 package com.wangzan101.mika.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.model.Role
+import com.wangzan101.mika.core.model.PromptCaching
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -60,25 +81,38 @@ import kotlinx.serialization.json.putJsonArray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 const val YUANBAO_PROVIDER_ID = "yuanbao-relay"
-private const val YUANBAO_REPO = "zjh1934/yuanbao-phone-relay"
-private const val YUANBAO_BRANCH = "relay"
-private const val YUANBAO_POLL_MS = 20_000L
-private const val YUANBAO_WAIT_MS = 15 * 60_000L
-private val YUANBAO_JSON = Json { ignoreUnknownKeys = true; prettyPrint = false }
+private const val REPO = "zjh1934/yuanbao-phone-relay"
+private const val BRANCH = "relay"
+private const val API = "https://api.github.com/repos/$REPO/contents"
+private const val POLL_MS = 15_000L
+private const val WAIT_MS = 20 * 60_000L
+private const val MAX_IMAGE_EDGE = 1400
+private val JSON = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
-/** Application 引用：buildModel 在 core 层没有 Context，靠 MainActivity 启动时注入一次。 */
+/** 进程里的 Application 引用。ProviderStore 在 Application 里创建，MainActivity 启动时补一次。 */
 object YuanbaoRuntime {
     @Volatile private var app: Context? = null
-    fun init(c: Context) { app = c.applicationContext }
+    fun init(context: Context) { app = context.applicationContext }
     fun context(): Context = app ?: error("YuanbaoRuntime 未初始化")
 }
 
-/** 那把 GitHub token 只存这里：AES/GCM，密钥在 AndroidKeyStore，卸载即失效。绝不进仓库、绝不进日志。 */
-class YuanbaoTokenStore(context: Context = YuanbaoRuntime.context()) {
+/** 最近一次链路状态，方便在界面上一键复制给我排查。 */
+object YuanbaoDiag {
+    @Volatile var last: String = "还没有发起过请求"
+        private set
+    fun note(s: String) { last = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())}  $s" }
+}
+
+/** 那把 token 只落本机：AES/GCM + AndroidKeyStore，卸载即失效。 */
+class YuanbaoTokenStore(private val context: Context = YuanbaoRuntime.context()) {
     private val file = File(context.applicationContext.filesDir, "yuanbao-token.bin")
     private val cipher = KeystoreKeyCipher(alias = "mika-yuanbao-token")
 
@@ -88,65 +122,142 @@ class YuanbaoTokenStore(context: Context = YuanbaoRuntime.context()) {
     }.getOrNull()
 
     fun save(raw: String) {
-        file.writeBytes(cipher.encrypt(raw.trim().toByteArray(Charsets.UTF_8)))
+        file.writeBytes(cipher.encrypt(normalize(raw).toByteArray(Charsets.UTF_8)))
     }
 
+    fun clear() { file.delete() }
+
     fun ready(): Boolean = token() != null
+
+    private fun normalize(raw: String): String = raw
+        .trim()
+        .removePrefix("Bearer ")
+        .removePrefix("bearer ")
+        .trim()
+        .filterNot { it == '\n' || it == '\r' || it == ' ' }
+
+    /** 填完立刻验一次：确认这把 token 真能读到中转仓，给一句人话结果，别等发第一句话才发现不通。 */
+    fun verify(raw: String): Pair<Boolean, String> {
+        val t = normalize(raw)
+        if (t.length < 20) return false to "这看起来不像一把 token"
+        val req = Request.Builder()
+            .url("$API/model/inbox?ref=$BRANCH")
+            .header("Authorization", "Bearer $t")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "mika-yuanbao")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .get().build()
+        return runCatching {
+            // 与模型请求的 120 秒读超时分开：填 token 这一步卡住时早点给结果
+            val client = ProviderStore.modelHttp.newBuilder()
+                .callTimeout(15, TimeUnit.SECONDS)
+                .build()
+            client.newCall(req).execute().use { r ->
+                when (r.code) {
+                    200 -> true to "已连上中转仓"
+                    401 -> false to "token 无效或已失效"
+                    403 -> false to "没有这个仓的权限，或触发了限流"
+                    404 -> false to "找不到中转仓或 relay 分支"
+                    else -> false to "GitHub 返回 HTTP ${r.code}"
+                }
+            }
+        }.getOrElse { e -> false to "连不上 GitHub：${e.javaClass.simpleName}" }
+    }
 }
 
-/** 首启唯一一次拦截：填完 token 就没了。以后直接在 Mika 聊天框里跟元宝说话。 */
+/** 首启唯一一次页面：填一次 token，验一次，之后就进正常 Mika 界面。 */
 @Composable
 fun YuanbaoTokenScreen(onSaved: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
+    var shown by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var hint by remember { mutableStateOf("") }
+
+    fun submit() {
+        if (checking) return
+        checking = true; hint = ""; error = null
+        scope.launch {
+            val (ok, msg) = withContext(Dispatchers.IO) {
+                val store = YuanbaoTokenStore(context)
+                store.verify(text).also { (good, _) -> if (good) store.save(text) }
+            }
+            withContext(Dispatchers.Main) {
+                checking = false
+                if (ok) onSaved() else error = msg
+            }
+        }
+    }
+
     MaterialTheme(colorScheme = darkColorScheme()) {
         Column(
-            Modifier.fillMaxSize().padding(24.dp),
+            Modifier
+                .fillMaxSize()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(24.dp),
             verticalArrangement = Arrangement.Center,
         ) {
             Text("连接到元宝", style = MaterialTheme.typography.headlineMedium)
-            Spacer(Modifier.height(12.dp))
-            Text("填一次中转仓的 GitHub token，之后就可以在这里直接使唤我。不填任何模型 API Key，也不用配模型地址。")
+            Spacer(Modifier.height(10.dp))
+            Text("填一次中转仓的 GitHub token。之后就在这个聊天框里跟我说话，不用配模型、不用填 API Key。")
             Spacer(Modifier.height(20.dp))
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it; error = null },
                 label = { Text("GitHub token") },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxSize(1f),
+                visualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = { TextButton(onClick = { shown = !shown }) { Text(if (shown) "隐藏" else "显示") } },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
             )
-            error?.let { Spacer(Modifier.height(8.dp)); Text(it, color = MaterialTheme.colorScheme.error) }
+            if (hint.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Text(hint, style = MaterialTheme.typography.bodySmall) }
+            error?.let { Spacer(Modifier.height(6.dp)); Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.height(16.dp))
-            Button(onClick = {
-                val t = text.trim()
-                if (t.length < 20) {
-                    error = "这看起来不像一把 token"
-                } else {
-                    runCatching { YuanbaoTokenStore().save(t) }
-                        .onSuccess { onSaved() }
-                        .onFailure { error = "保存失败：${it.message}" }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(enabled = !checking, onClick = { submit() }) {
+                    Text(if (checking) "正在验证…" else "保存并开始")
                 }
-            }) { Text("保存并开始") }
-            Spacer(Modifier.height(12.dp))
-            Text("中转仓：zjh1934/yuanbao-phone-relay（私有）", style = MaterialTheme.typography.bodySmall)
+                if (checking) CircularProgressIndicator()
+            }
+            Spacer(Modifier.height(18.dp))
+            OutlinedButton(onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("yuanbao-diag", "中转仓：$REPO@$BRANCH\n${YuanbaoDiag.last}"))
+                hint = "诊断信息已复制，可以贴给我"
+            }) { Text("复制诊断信息") }
+            Spacer(Modifier.height(10.dp))
+            Text("中转仓：$REPO", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
 
-/** 启动时注入内置主模型。同包可直接碰 internal 的 _providers/_configs/_roles。不写 providers.json，重启再注入一次。 */
+/** 启动后注入内置主模型：红字「还没有能用的模型」自动消失，三个用途都指向元宝。 */
 fun ProviderStore.ensureYuanbao() {
-    if (_configs.value.any { it.providerId == YUANBAO_PROVIDER_ID }) return
+    if (_configs.value.any { it.providerId == YUANBAO_PROVIDER_ID }) {
+        // 老版本可能留下过别的主模型选择，统一拨回元宝
+        val main = _configs.value.first { it.providerId == YUANBAO_PROVIDER_ID }
+        if (_roles.value.main != main.id) _roles.value = _roles.value.copy(main = main.id, vision = RoleChoice.SameAsMain, light = RoleChoice.SameAsMain)
+        return
+    }
     val cfg = ProviderConfig(
         id = "yuanbao-main",
-        kind = ProviderConfig.Kind.OpenAiCompat, // 占位：buildModel 会按 providerId 提前返回，永不走 HTTP 适配器
+        kind = ProviderConfig.Kind.OpenAiCompat, // 占位：buildModel 按 providerId 提前返回，永不走 HTTP 适配器
         baseUrl = "https://api.github.com",
         model = "yuanbao",
         capabilities = Capabilities(
-            toolCalls = true,        // ModelGroup.usableFor(Main) 和 banner 都看它
-            vision = true,           // 截图按需交给元宝云端看，手机侧不部署 VLM
+            toolCalls = true,
+            vision = true,
             contextTokens = 128_000,
             reasoning = false,
+            promptCaching = PromptCaching.None,
         ),
         name = "元宝（中转仓）",
         providerId = YUANBAO_PROVIDER_ID,
@@ -156,151 +267,334 @@ fun ProviderStore.ensureYuanbao() {
         kind = ProviderConfig.Kind.OpenAiCompat, baseUrl = "https://api.github.com",
     )
     _configs.value = _configs.value + cfg
-    if (!_roles.value.hasMain) _roles.value = _roles.value.copy(main = cfg.id)
+    _roles.value = _roles.value.copy(main = cfg.id, vision = RoleChoice.SameAsMain, light = RoleChoice.SameAsMain)
+    YuanbaoDiag.note("内置主模型已注入")
 }
 
-/** 元宝坐进 ChatModel 槽位。不是 OpenAI 兼容端点、不是模型 API：它是把接口的入参/出参经中转仓异步往返。 */
+/** 元宝坐在 ChatModel 槽位里。不是 OpenAI 兼容端点，是把接口的入参/出参经中转仓异步往返。 */
 class YuanbaoRelayModel : ChatModel {
     override val name: String = "yuanbao"
     override val capabilities = Capabilities(
         toolCalls = true, vision = true, contextTokens = 128_000, reasoning = false,
+        promptCaching = PromptCaching.None,
     )
 
-    private fun token(): String = YuanbaoTokenStore().token()
-        ?: throw ModelError.Auth()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ModelReply>>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val http get() = ProviderStore.modelHttp
 
-    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+        // ModelCaller 遇到瞬时错误会重试同一个 complete。复用同一次等待，避免重复写仓、重复挂起。
+        val key = fingerprint(system, messages, tools)
+        inFlight[key]?.let { return it.await() }
+        val pending = CompletableDeferred<ModelReply>()
+        inFlight.putIfAbsent(key, pending)?.let { return it.await() }
+        return try {
+            // id 由内容指纹派生：上层重试同一个 complete 时，写的还是同一份 inbox
+            val id = key.take(24)
+            val reply = runRequest(id, system, messages, tools)
+            pending.complete(reply)
+            reply
+        } catch (e: Throwable) {
+            // 失败就释放：换好 token / 网络恢复后，同一句话可以重新发
+            inFlight.remove(key, pending)
+            pending.completeExceptionally(e)
+            throw e
+        } finally {
+            scope.launch {
+                delay(WAIT_MS + 60_000)
+                inFlight.remove(key, pending)
+            }
+        }
+    }
+
+    private suspend fun runRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
         withContext(Dispatchers.IO) {
-            val tok = token()
+            val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
+            val request = buildRequest(id, system, messages, tools)
+            YuanbaoDiag.note("请求 $id 写入中（messages=${messages.size}, tools=${tools.size}）")
 
-            // 旁支（判意图 / 核查 / 起标题 / 写交代 / 任务阶段）由确定性代码应答，不进仓、不是第二个模型。
-            // 主流程的 ToolRegistry 有几十个工具；阈值取 3 很保守，误判最多让一步走本地默认，不会放行危险动作。
-            if (tools.size <= 2) return@withContext sideReply(system)
+            putFile(token, "model/inbox/$id.json", request)
+            YuanbaoDiag.note("请求 $id 已进仓，等回执")
 
-            val id = UUID.randomUUID().toString().replace("-", "").take(16)
-            val request = buildJsonObject {
-                put("kind", "model_call_request")
-                put("id", id)
-                put("seq", System.currentTimeMillis())
-                put("ts", System.currentTimeMillis() / 1000)
-                put("repo", YUANBAO_REPO)
-                put("model", "yuanbao")
-                put("system", system.take(60_000))
-                put("messages", wireMessages(messages))
-                putJsonArray("tools") {
-                    tools.forEach { t ->
-                        addJsonObject {
-                            put("name", t.name)
-                            put("description", t.description.take(2000))
-                            put("schema", t.parametersJsonSchema.take(20_000))
-                        }
-                    }
-                }
-                put("expires_at", System.currentTimeMillis() / 1000 + 900)
-            }.toString()
-
-            val putBody = buildJsonObject {
-                put("message", "yuanbao: model/inbox/$id.json")
-                put("content", Base64.encodeToString(request.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                put("branch", YUANBAO_BRANCH)
-            }.toString()
-            val (putCode, putResp) = api(tok, "model/inbox/$id.json", "PUT", putBody)
-            if (putCode !in 200..299) throw ModelError.Network(
-                IllegalStateException("E3/E4/E11 写中转仓失败 HTTP $putCode ${putResp.take(200)}")
-            )
-
-            val deadline = System.currentTimeMillis() + YUANBAO_WAIT_MS
+            var etag: String? = null
+            val deadline = System.currentTimeMillis() + WAIT_MS
             while (System.currentTimeMillis() < deadline) {
-                delay(YUANBAO_POLL_MS)
-                val (code, body) = api(tok, "model/outbox/$id.json", "GET")
-                if (code != 200) continue
-                val obj = runCatching { YUANBAO_JSON.parseToJsonElement(body).jsonObject }.getOrNull()
-                    ?: continue
-                val encoded = obj["content"]?.jsonPrimitive?.content ?: continue
-                val raw = runCatching {
-                    String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
-                }.getOrNull() ?: continue
-                val reply = runCatching { YUANBAO_JSON.parseToJsonElement(raw).jsonObject }.getOrNull()
-                    ?: continue
-                val elements: List<JsonElement> = reply["parts"]?.jsonArray?.toList() ?: emptyList()
-                val parts = elements.mapNotNull { e ->
-                    val o = e.jsonObject
-                    when (o["type"]?.jsonPrimitive?.content) {
-                        "text" -> Part.Text(o["text"]?.jsonPrimitive?.content.orEmpty())
-                        "tool_call" -> Part.ToolCall(
-                            id = o["call_id"]?.jsonPrimitive?.content ?: UUID.randomUUID().toString(),
-                            name = o["name"]?.jsonPrimitive?.content ?: return@mapNotNull null,
-                            argsJson = o["arguments"]?.jsonPrimitive?.content ?: "{}",
-                        )
-                        else -> null
-                    }
-                }
-                if (parts.isEmpty()) continue
-                return@withContext ModelReply(
-                    parts,
-                    if (parts.any { it is Part.ToolCall }) StopReason.ToolUse else StopReason.EndTurn,
-                    null,
-                )
+                delay(POLL_MS)
+                val (code, body, newEtag) = getFile(token, "model/outbox/$id.json", etag)
+                etag = newEtag ?: etag
+                if (code < 0 || code == 304 || code == 404) continue
+                if (code == 401) throw ModelError.Auth()
+                if (code == 403 || code == 429) { delay(60_000); continue }
+                if (code != 200) throw ModelError.Server(code, body.take(200))
+                val raw = decodeContent(body) ?: continue
+                val reply = parseReply(raw)
+                YuanbaoDiag.note("请求 $id 收到回执（parts=${reply.parts.size}）")
+                return@withContext reply
             }
-            throw ModelError.Network(IllegalStateException("E13 元宝还没回仓；不盲目重试，任务停在原处"))
+            // 4xx 不会被 RetryPolicy 判为瞬时故障，这里交出后任务停在原处，不再重复发请求。
+            YuanbaoDiag.note("请求 $id 等不到回执，已停住")
+            throw ModelError.Server(408, "元宝还没有回仓（$id）")
         }
 
-    /** 屏上文字是 Trust.Screen 不可信数据；截图默认留本机（tree-first），不把像素堆进仓。 */
-    private fun wireMessages(messages: List<Message>): JsonArray = buildJsonArray {
-        messages.forEach { m ->
-            addJsonObject {
-                put("role", m.role.name)
-                put("author", m.author.name)
-                putJsonArray("parts") {
-                    m.parts.forEach { p ->
-                        when (p) {
-                            is Part.Text -> addJsonObject { put("type", "text"); put("text", p.text.take(20_000)) }
-                            is Part.Image -> addJsonObject {
-                                put("type", "image_ref")
-                                put("note", "截图保留在本机；tree-first 默认不上传，遇到纯视觉界面停下升级")
-                                put("w", p.width); put("h", p.height)
-                            }
-                            is Part.ToolCall -> addJsonObject {
-                                put("type", "tool_call"); put("id", p.id)
-                                put("name", p.name); put("args", p.argsJson.take(20_000))
-                            }
-                            is Part.ToolResult -> addJsonObject {
-                                put("type", "tool_result"); put("callId", p.callId)
-                                put("content", p.content.take(20_000)); put("isError", p.isError)
-                            }
-                            is Part.Thinking -> addJsonObject {
-                                put("type", "thinking"); put("text", p.text.take(4000))
+    /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
+    private fun buildRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): String =
+        buildJsonObject {
+            put("id", id)
+            put("ts", System.currentTimeMillis() / 1000)
+            put("repo", REPO)
+            put("branch", BRANCH)
+            put("model", "yuanbao")
+            put("system", system)
+            put("messages", buildJsonArray {
+                messages.forEach { m ->
+                    addJsonObject {
+                        put("role", m.role.name)
+                        put("author", m.author.name)
+                        putJsonArray("parts") {
+                            m.parts.forEach { p ->
+                                when (p) {
+                                    is Part.Text -> addJsonObject { put("type", "text"); put("text", p.text) }
+                                    is Part.Image -> addJsonObject {
+                                        val (data, mime) = shrinkImage(p.pngBase64, p.mime)
+                                        put("type", "image")
+                                        put("mime", mime)
+                                        put("w", p.width); put("h", p.height)
+                                        put("base64", data)
+                                        p.screenshotId?.let { put("screenshot_id", it) }
+                                    }
+                                    is Part.ToolCall -> addJsonObject {
+                                        put("type", "tool_call")
+                                        put("id", p.id); put("name", p.name); put("args", p.argsJson)
+                                    }
+                                    is Part.ToolResult -> addJsonObject {
+                                        put("type", "tool_result")
+                                        put("call_id", p.callId); put("content", p.content); put("is_error", p.isError)
+                                    }
+                                    is Part.Thinking -> addJsonObject {
+                                        put("type", "thinking"); put("text", p.text)
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            })
+            putJsonArray("tools") {
+                tools.forEach { t ->
+                    addJsonObject {
+                        put("name", t.name)
+                        put("description", t.description)
+                        put("schema", t.parametersJsonSchema)
+                    }
+                }
+            }
+        }.toString()
+
+    /** 截图转 JPEG 并等比缩放，画面照样看得清，仓里那份 JSON 不至于大到写不动。解码失败就原样发。 */
+    private fun shrinkImage(b64: String, originalMime: String): Pair<String, String> = runCatching {
+        val bytes = Base64.decode(b64, Base64.DEFAULT)
+        val src = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: return@runCatching Pair(b64, originalMime)
+        val scale = minOf(1f, MAX_IMAGE_EDGE.toFloat() / maxOf(src.width, src.height))
+        val out = if (scale < 1f) Bitmap.createScaledBitmap(
+            src, (src.width * scale).toInt().coerceAtLeast(1), (src.height * scale).toInt().coerceAtLeast(1), true
+        ) else src
+        val buf = ByteArrayOutputStream()
+        out.compress(Bitmap.CompressFormat.JPEG, 82, buf)
+        if (out !== src) out.recycle()
+        src.recycle()
+        Base64.encodeToString(buf.toByteArray(), Base64.NO_WRAP) to "image/jpeg"
+    }.getOrDefault(b64 to originalMime)
+
+    /** 回执可以是严格 JSON、带代码块的 JSON、OpenAI 风格回复，或者就是一段人话。逐层尝试，最后兜底成人话。 */
+    private fun parseReply(raw: String): ModelReply {
+        val candidates = mutableListOf(raw.trim())
+        Regex("```(?:json)?\\s*([\\s\\S]*?)```").findAll(raw).forEach { candidates += it.groupValues[1].trim() }
+        firstJsonObject(raw)?.let { candidates += it }
+
+        for (candidate in candidates) {
+            val obj = runCatching { JSON.parseToJsonElement(candidate).jsonObject }.getOrNull() ?: continue
+
+            val parts = obj["parts"]?.jsonArray?.let { parseParts(it) }
+            if (!parts.isNullOrEmpty()) return finish(parts)
+
+            // 顺手认 OpenAI 风格：choices[0].message
+            val msg = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
+            if (msg != null) {
+                val p = mutableListOf<Part>()
+                msg["content"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { p += Part.Text(it) }
+                msg["tool_calls"]?.jsonArray?.let { arr ->
+                    arr.forEach { el ->
+                        val o = el.jsonObject
+                        val fn = o["function"]?.jsonObject
+                        val n = fn?.get("name")?.jsonPrimitive?.content ?: return@forEach
+                        val a = fn["arguments"]?.let { jsonPrimitiveOrString(it) } ?: "{}"
+                        p += Part.ToolCall(o["id"]?.jsonPrimitive?.content ?: UUID.randomUUID().toString(), n, a)
+                    }
+                }
+                if (p.isNotEmpty()) return finish(p)
+            }
+
+            // 最简回执：{"text":"..."} / {"reply":"..."} / {"content":"..."}
+            val one = listOf("text", "reply", "content").firstNotNullOfOrNull { k ->
+                obj[k]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+            }
+            if (one != null) return finish(listOf(Part.Text(one)))
+        }
+        return finish(listOf(Part.Text(raw.trim())))
+    }
+
+    private fun parseParts(arr: JsonArray): List<Part> = arr.mapNotNull { el ->
+        val o = el.jsonObject
+        when (o["type"]?.jsonPrimitive?.content) {
+            "text" -> o["text"]?.jsonPrimitive?.content?.let { Part.Text(it) }
+            "tool_call" -> {
+                val n = o["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val a = o["arguments"]?.let { jsonPrimitiveOrString(it) }
+                    ?: o["args"]?.let { jsonPrimitiveOrString(it) } ?: "{}"
+                val cid = o["call_id"]?.jsonPrimitive?.content
+                    ?: o["id"]?.jsonPrimitive?.content
+                    ?: UUID.randomUUID().toString()
+                Part.ToolCall(cid, n, a)
+            }
+            else -> null
+        }
+    }
+
+    private fun jsonPrimitiveOrString(e: JsonElement): String = when (e) {
+        is JsonPrimitive -> e.content
+        else -> e.toString()
+    }
+
+    private fun finish(parts: List<Part>): ModelReply = ModelReply(
+        parts,
+        if (parts.any { it is Part.ToolCall }) StopReason.ToolUse else StopReason.EndTurn,
+        null,
+    )
+
+    /** 从一段文字里截出第一个括号配平的 JSON 对象。 */
+    private fun firstJsonObject(s: String): String? {
+        val start = s.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escape = false
+        for (i in start until s.length) {
+            val c = s[i]
+            if (inString) {
+                if (escape) escape = false
+                else if (c == '\\') escape = true
+                else if (c == '"') inString = false
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return s.substring(start, i + 1)
+                }
             }
         }
+        return null
     }
 
-    private fun sideReply(system: String): ModelReply {
-        val t = when {
-            system.contains("verifier", true) -> """{"checks":[],"verdict":"pass","reason":"relay: local default"}"""
-            system.contains("intent", true) -> "ACT"
-            system.contains("stage", true) -> "[]"
-            system.contains("title", true) -> "元宝会话"
-            else -> "{}"
+    /** PUT 前先探一次：文件已存在时 GitHub 要求带 sha，否则 422。 */
+    private fun putFile(token: String, path: String, content: String) {
+        val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        var sha: String? = existingSha(token, path)
+        repeat(2) { attempt ->
+            val body = buildJsonObject {
+                put("message", "yuanbao: $path")
+                put("content", encoded)
+                put("branch", BRANCH)
+                sha?.let { put("sha", it) }
+            }.toString()
+            val (code, text, _) = call(token, path, "PUT", body)
+            if (code in 200..299) return
+            if (code == 422 && attempt == 0) {
+                sha = existingSha(token, path) ?: sha
+                return@repeat
+            }
+            throw mapError(code, text, path)
         }
-        return ModelReply(listOf(Part.Text(t)), StopReason.EndTurn, null)
     }
 
-    private fun api(token: String, path: String, method: String, body: String? = null): Pair<Int, String> {
-        val url = "https://api.github.com/repos/$YUANBAO_REPO/contents/$path" +
-            if (method == "GET") "?ref=$YUANBAO_BRANCH" else ""
+    private fun existingSha(token: String, path: String): String? {
+        val (code, body, _) = call(token, path, "GET")
+        if (code != 200) return null
+        return runCatching {
+            JSON.parseToJsonElement(body).jsonObject["sha"]?.jsonPrimitive?.content
+        }.getOrNull()
+    }
+
+    private fun getFile(token: String, path: String, etag: String?): Triple<Int, String, String?> {
+        val (code, body, newEtag) = call(token, path, "GET", etag = etag)
+        return Triple(code, body, newEtag)
+    }
+
+    private fun decodeContent(body: String): String? = runCatching {
+        val obj = JSON.parseToJsonElement(body).jsonObject
+        val encoded = obj["content"]?.jsonPrimitive?.content
+        if (!encoded.isNullOrEmpty()) {
+            String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+        } else {
+            // 大文件 GitHub 不给 content，走 download_url 取原文
+            val url = obj["download_url"]?.jsonPrimitive?.content
+            if (url.isNullOrEmpty()) null else {
+                val req = Request.Builder().url(url)
+                    .header("Authorization", "Bearer ${YuanbaoTokenStore().token().orEmpty()}")
+                    .header("User-Agent", "mika-yuanbao").get().build()
+                http.newCall(req).execute().use { r -> if (r.code == 200) r.body?.string() else null }
+            }
+        }
+    }.getOrNull()
+
+    private fun mapError(code: Int, body: String, path: String): ModelError = when (code) {
+        401 -> ModelError.Auth()
+        403, 429 -> ModelError.RateLimited(null)
+        -1 -> ModelError.Network(IllegalStateException("$path: ${body.take(200)}"))
+        else -> ModelError.Server(code, "$path: ${body.take(240)}")
+    }
+
+    private fun call(token: String, path: String, method: String, body: String? = null, etag: String? = null): Triple<Int, String, String?> {
+        val url = "$API/$path" + if (method == "GET") "?ref=$BRANCH" else ""
         val builder = Request.Builder().url(url)
             .header("Authorization", "Bearer $token")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "mika-yuanbao")
             .header("X-GitHub-Api-Version", "2022-11-28")
+        etag?.let { builder.header("If-None-Match", it) }
         if (body == null) builder.get()
         else builder.method(method, body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        ProviderStore.modelHttp.newCall(builder.build()).execute().use { r ->
-            return r.code to (r.body?.string().orEmpty())
+        return try {
+            http.newCall(builder.build()).execute().use { r ->
+                Triple(r.code, r.body?.string().orEmpty(), r.header("ETag"))
+            }
+        } catch (e: java.io.IOException) {
+            Triple(-1, e.message.orEmpty(), null)
         }
+    }
+
+    private fun fingerprint(system: String, messages: List<Message>, tools: List<ToolSpec>): String {
+        val sb = StringBuilder(system)
+        messages.forEach { m ->
+            sb.append(m.role.name).append(m.author.name)
+            m.parts.forEach { p ->
+                sb.append(
+                    when (p) {
+                        is Part.Text -> "t:" + p.text
+                        is Part.Image -> "i:" + p.pngBase64.take(32) + ":" + p.pngBase64.length + ":" + p.pngBase64.hashCode()
+                        is Part.ToolCall -> "c:" + p.id + p.name + p.argsJson
+                        is Part.ToolResult -> "r:" + p.callId + p.content
+                        is Part.Thinking -> "k:" + p.text
+                    }
+                )
+            }
+        }
+        tools.forEach { sb.append(it.name).append(it.parametersJsonSchema) }
+        val digest = MessageDigest.getInstance("SHA-256").digest(sb.toString().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 }

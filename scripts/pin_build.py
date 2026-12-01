@@ -10,13 +10,13 @@ p = os.environ.get("GRADLE_FILE", "upstream/app/build.gradle.kts")
 s = open(p, encoding="utf-8").read()
 n = int(os.environ.get("RUN_NO", "1"))
 
-# 1) 固定 applicationId：沿用上游，永不修改。
-#    改包名会让覆盖安装失败，且上游存在硬编码包名 / FileProvider authority 的风险。
+# 1) 沿用上游 applicationId。改包名会让覆盖安装失败，
+#    且上游存在硬编码包名 / FileProvider authority 相关代码。
 assert 'applicationId = "com.wangzan101.mika"' in s, \
     "upstream applicationId changed - review before pinning"
 s = s.replace(
     'applicationId = "com.wangzan101.mika"',
-    'applicationId = "com.wangzan101.mika" // PINNED: 元宝版固定包名，永不修改（覆盖安装前提）',
+    'applicationId = "com.wangzan101.mika" // PINNED: 固定包名，覆盖安装前提',
     1,
 )
 

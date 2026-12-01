@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""把「元宝版」焊进 Mika 上游源码：复制 1 个新 Kotlin 文件 + 3 处精确文本替换。
+"""把「元宝版」焊进 Mika 上游源码：复制 1 个新 Kotlin 文件 + 4 处精确文本替换。
 
-上游源码一行不改地 clone 到 upstream/，本脚本现贴现用；同步上游不会冲突。
-所有替换都断言原文存在，上游变了就立刻报错，绝不静默产出半截包。
+上游源码 clone 到 upstream/，本脚本现贴现用；同步上游时只需核对锚点。
+锚点缺失即报错退出。
 """
 import pathlib
 import shutil
@@ -39,7 +39,7 @@ patch(
     """    init {
         dir.mkdirs()
         load()
-        ensureYuanbao() // 元宝版：注入内置主模型，用户不需要添加任何服务商
+        ensureYuanbao() // 注入内置主模型
     }""",
 )
 
@@ -49,7 +49,7 @@ patch(
     """internal fun ProviderStore.buildModel(cfg: ProviderConfig, apiKey: String?, endpoint: ModelEndpoint?, setup: ClientSetup): ChatModel {
     val (kind, adapterBase) = adapterFor(cfg, endpoint)""",
     """internal fun ProviderStore.buildModel(cfg: ProviderConfig, apiKey: String?, endpoint: ModelEndpoint?, setup: ClientSetup): ChatModel {
-    if (cfg.providerId == YUANBAO_PROVIDER_ID) return YuanbaoRelayModel() // 元宝版：唯一脑子
+    if (cfg.providerId == YUANBAO_PROVIDER_ID) return YuanbaoRelayModel() // 中转仓驱动
     val (kind, adapterBase) = adapterFor(cfg, endpoint)""",
 )
 
@@ -71,15 +71,11 @@ patch(
     """        val store = ProviderStore.get(this)
         YuanbaoRuntime.init(this)
         setContent {
-            // 元宝版：只在没填 token 时拦这一次；填完 recreate()，以后直接进聊天框
             if (!YuanbaoTokenStore(this@MainActivity).ready()) {
                 YuanbaoTokenScreen(onSaved = { recreate() })
                 return@setContent
             }
 """,
 )
-
-# 5) 把「模型」设置页里误导性的「添加」按钮保留即可（用户不需要点它），
-#    但注入后 configFor(Main) 已非空，红字 banner 不再出现，无需改 UI。
 
 print("yuanbao patch applied OK")
