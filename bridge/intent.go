@@ -58,11 +58,29 @@ type RemoteTaskRequest struct {
 }
 
 // validateIntent 做四件事：工具白名单、参数白名单、指令字段拒收、值域校验。
+var allowedTopKeys = map[string]bool{
+	"id": true, "seq": true, "ts": true, "name": true, "arguments": true,
+	"constraints": true, "reply_to": true, "ttl_sec": true, "sig": true,
+}
+
 func validateIntent(raw []byte) (ToolIntent, error) {
 	var it ToolIntent
 	if err := json.Unmarshal(raw, &it); err != nil {
 		return it, fmt.Errorf("E12 malformed intent: %w", err)
 	}
+
+	// 先按原始 map 检查顶层：struct Unmarshal 会静默丢弃未知字段，
+	// 若只查 struct，注入的 system_prompt / tools 就会从这道缝里溜过去。
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return it, fmt.Errorf("E12 malformed intent: %w", err)
+	}
+	for k := range top {
+		if !allowedTopKeys[k] {
+			return it, fmt.Errorf("E12 unknown top-level field %q (schema additionalProperties=false)", k)
+		}
+	}
+
 	if it.ID == "" || it.Seq <= 0 || it.Sig == "" {
 		return it, fmt.Errorf("E12 missing id/seq/sig")
 	}
@@ -71,7 +89,7 @@ func validateIntent(raw []byte) (ToolIntent, error) {
 	}
 
 	// 拒收任何试图携带提示词或内部动作的字段（顶层 + arguments + constraints）
-	for _, scan := range []map[string]any{flattenTop(it), it.Arguments, it.Constraints} {
+	for _, scan := range []map[string]any{top, it.Arguments, it.Constraints} {
 		for k := range scan {
 			for _, bad := range forbiddenIntentFields {
 				if strings.EqualFold(k, bad) {
@@ -113,13 +131,6 @@ func validateIntent(raw []byte) (ToolIntent, error) {
 		}
 	}
 	return it, nil
-}
-
-func flattenTop(it ToolIntent) map[string]any {
-	b, _ := json.Marshal(it)
-	m := map[string]any{}
-	_ = json.Unmarshal(b, &m)
-	return m
 }
 
 // toRemoteTask 只做形状转换。真正执行在 Mika 侧；此处绝不调用设备工具。

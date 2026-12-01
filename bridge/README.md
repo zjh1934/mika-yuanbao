@@ -20,9 +20,12 @@ Mika 的 `OpenAiCompatModel` 面向逐步推理：一次点击问一次模型、
 ## 构建
 
 ```bash
-go build -o chat_bus ./chat_bus.go          # 本机 / 小主机
-GOOS=android GOARCH=arm64 go build -o chat_bus_arm64 ./chat_bus.go   # 手机侧 companion
+go build -o /dev/null ./...                 # 先编译校验（chat_bus.go + intent.go 同包）
+go build -o chat_bus ./                    # 本机 / 小主机
+GOOS=android GOARCH=arm64 go build -o chat_bus_arm64 ./   # 手机侧 companion
 ```
+
+> 沙盒里没有 Go 工具链，本轮**未编译验证**；8 个 JSON 协议文件已通过解析校验，工具名白名单与字典一致。请在你本地或 CI 跑一次 `go build ./...` 再往下接。
 
 阶段一先跑在 Termux 或旧手机上验证协议；阶段三再考虑编进 APK 资源或换常开小主机（局域网直连，GitHub 退为外网兜底）。
 
