@@ -16,6 +16,7 @@
     python3 desk.py stream '一段话'    # 复杂任务分多段：边写边显示，先不收尾
     python3 desk.py write '<JSON>'     # 收尾这一轮（有 stream 时自动补 final）
     python3 desk.py check '<JSON>'     # 只校验不提交
+    python3 desk.py release [thread]  # 卡住时释放认领
     python3 desk.py say '……'           # 主动插一句话（带 thread，落到我这个对话）
     python3 desk.py daemon             # 后台常驻盯新轮次
 
@@ -84,6 +85,8 @@ def req(path, method="GET", body=None):
     url = "%s/%s" % (API, path)
     if method == "GET":
         url += "?ref=%s&_=%d" % (BRANCH, int(time.time() * 1000))
+    elif "?" not in path:
+        url += "?ref=%s" % BRANCH
     headers = {
         "Authorization": "Bearer " + TOKEN,
         "Accept": "application/vnd.github+json",
@@ -437,6 +440,30 @@ def cmd_stream(payload):
         print("还在岗：继续 stream 下一段，或 write 收尾。")
 
 
+
+def delete_file(path, msg):
+    c, meta, _ = req(path)
+    if c != 200 or not isinstance(meta, dict) or not meta.get("sha"):
+        return False, "文件不存在或取不到 sha"
+    c2, _, _ = req(path + "?_=" + str(int(time.time() * 1000)), "DELETE",
+                   {"message": msg, "sha": meta["sha"], "branch": BRANCH})
+    return c2 in (200, 201), "HTTP %s" % c2
+
+
+def cmd_release(arg=None):
+    """释放认领：换打工对话 / 身份重建后卡住时用。只删 claim，不动任何消息。"""
+    tid = arg or my_thread()
+    if not tid:
+        print("说清要释放哪个对话：python3 desk.py release <thread>")
+        return
+    c = claim_of(tid)
+    if not c:
+        print("本来就没被认领。")
+        return
+    ok, msg = delete_file("%s/%s.json" % (CLAIMS, tid), "desk release " + tid[:20])
+    print(("✓ 已释放 %s（原认领者 %s）" % (tid, c.get("by", "?")))
+          if ok else "✗ 没删掉：" + msg)
+
 def cmd_say(text):
     tid = my_thread() or ""
     ok, msg = put_new("%s/%d-desk.json" % (PUSH, int(time.time())),
@@ -513,6 +540,8 @@ def main():
         cmd_loop(int(rest[0]) if rest else 55)
     elif cmd == "daemon":
         cmd_daemon()
+    elif cmd == "release":
+        cmd_release(rest[0] if rest else None)
     elif cmd == "say" and rest:
         cmd_say(" ".join(rest))
     else:
