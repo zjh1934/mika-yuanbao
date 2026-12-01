@@ -442,9 +442,10 @@ class YuanbaoRelayModel : StreamingChatModel {
      *  去重放在 Lifecycle 里「写成功才算」，失败会重试，不会把卡永久吞掉。 */
     private fun ensureInvite(token: String, tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
-        // 用户真的在这个窗口发了第一句话 → 补发卡。
-        // force 跳过「删除后自动补位」的抑制：那个窗口本来就该有自己的 tid 和卡。
-        YuanbaoLifecycle.onOpened(tid, force = true)
+        // 用户真的在这个窗口发了请求 → 这一定是真窗口。
+        // fromRequest 同时跳过「真伪校验」和「删除后补位抑制」：Fresh 窗口还没落盘，
+        // 用 list()/exists() 判真伪会把它误杀；这一句是入职卡的最后保证。
+        YuanbaoLifecycle.onOpened(tid, fromRequest = true)
     }
 
     /** 正文来自 InviteCard（从 invite_card.md 生成），和守望入职卡、兜底 md 逐字一致。 */
