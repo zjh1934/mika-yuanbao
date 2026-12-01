@@ -10,6 +10,18 @@
 
 package com.wangzan101.mika.settings
 
+import com.wangzan101.mika.chat.ConversationStore
+import com.wangzan101.mika.chat.CurrentChat
+import com.wangzan101.mika.core.model.Capabilities
+import com.wangzan101.mika.core.model.ChatModel
+import com.wangzan101.mika.core.model.Message
+import com.wangzan101.mika.core.model.ModelError
+import com.wangzan101.mika.core.model.ModelReply
+import com.wangzan101.mika.core.model.Part
+import com.wangzan101.mika.core.model.PromptCaching
+import com.wangzan101.mika.core.model.StopReason
+import com.wangzan101.mika.core.model.StreamingChatModel
+import com.wangzan101.mika.core.model.ToolSpec
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -52,15 +64,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.wangzan101.mika.core.model.Capabilities
-import com.wangzan101.mika.core.model.ChatModel
-import com.wangzan101.mika.core.model.Message
-import com.wangzan101.mika.core.model.ModelError
-import com.wangzan101.mika.core.model.ModelReply
-import com.wangzan101.mika.core.model.Part
-import com.wangzan101.mika.core.model.PromptCaching
-import com.wangzan101.mika.core.model.StopReason
-import com.wangzan101.mika.core.model.ToolSpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -307,7 +310,7 @@ fun ProviderStore.ensureYuanbao() {
 }
 
 /** 元宝坐在 ChatModel 槽位里。不是 OpenAI 兼容端点，是把接口的入参/出参经中转仓异步往返。 */
-class YuanbaoRelayModel : ChatModel {
+class YuanbaoRelayModel : StreamingChatModel {
     override val name: String = "yuanbao"
     override val capabilities = Capabilities(
         toolCalls = true, vision = true, contextTokens = 128_000, reasoning = false,
@@ -318,7 +321,18 @@ class YuanbaoRelayModel : ChatModel {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http get() = ProviderStore.modelHttp
 
-    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+    // 前台 DeskBrain 只在模型是 StreamingChatModel 时才「边写边说」；否则整条回执到了
+    // 才一次性蹦出来。实现它，复杂任务分多段写的每一段才会即时上屏。
+    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+        doComplete(system, messages, tools) {}
+
+    override suspend fun completeStreaming(
+        system: String, messages: List<Message>, tools: List<ToolSpec>, onText: (String) -> Unit,
+    ): ModelReply = doComplete(system, messages, tools, onText)
+
+    private suspend fun doComplete(
+        system: String, messages: List<Message>, tools: List<ToolSpec>, onText: (String) -> Unit,
+    ): ModelReply {
         // 起标题、判意图、任务阶段、核查这些旁支，也照样进中转仓：请求留痕、回执落仓。
         // 但回执由设备侧即时合成并异步写仓，complete() 立刻交还 AgentLoop，
         // 免得一个 8 秒就超时的标题把整轮对话拖进分钟级的等回仓。
@@ -346,7 +360,7 @@ class YuanbaoRelayModel : ChatModel {
             // 每次真发都是新 id：同一句话重发会拿到新回执，不会撞上一次的 outbox。
             // 上层重试由 inFlight 挡住，不会产生第二份 inbox。
             val id = newId()
-            val reply = runRequest(id, system, messages, tools)
+            val reply = runRequest(id, system, messages, tools, onText)
             pending.complete(reply)
             reply
         } catch (e: Throwable) {
@@ -407,7 +421,10 @@ class YuanbaoRelayModel : ChatModel {
         return t.take(16).ifBlank { "新对话" }
     }
 
-    private suspend fun runRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+    private suspend fun runRequest(
+        id: String, system: String, messages: List<Message>, tools: List<ToolSpec>,
+        onText: (String) -> Unit,
+    ): ModelReply =
         withContext(Dispatchers.IO) {
             val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
             val request = buildRequest(id, system, messages, tools)
@@ -421,11 +438,37 @@ class YuanbaoRelayModel : ChatModel {
 
             var etag: String? = null
             var pollMs = POLL_MS
+            var streamSeq = 1
+            val spoken = StringBuilder()
             val deadline = System.currentTimeMillis() + WAIT_MS
             while (System.currentTimeMillis() < deadline) {
-                // 门铃一响就提前醒去查回执；没响才按 pollMs 等（限流时自动放慢）。
+                // 门铃一响就提前醒去查；没响才按 pollMs 等（限流时自动放慢）。
                 // 之前是死等 15 秒，回执早写好了屏幕却一直不动，就是这里。
                 YuanbaoBell.waitTick(pollMs)
+
+                // 复杂任务分多段：守望把每段镜像到 model/stream/<id>/NNN.json。
+                // 按序号递增逐段取，累计全文交给 onText —— DeskBrain 自己算增量边写边说。
+                // 一个任务本来就是多轮多回执，不该被压成一条一次性蹦出来。
+                var more = true
+                while (more && streamSeq <= 998) {
+                    val sr = getFile(token, "model/stream/$id/%03d.json".format(streamSeq), null)
+                    if (sr.code != 200) {
+                        more = false
+                    } else {
+                        val seg = decodeContent(sr.body)
+                        if (seg != null) {
+                            val obj = runCatching { Json.parseToJsonElement(seg).jsonObject }.getOrNull()
+                            val piece = obj?.get("text")?.jsonPrimitive?.content.orEmpty()
+                            if (piece.isNotEmpty()) {
+                                spoken.append(piece)
+                                runCatching { onText(spoken.toString()) }
+                                    .onFailure { YuanbaoDiag.note("onText 异常 ${it.javaClass.simpleName}") }
+                            }
+                        }
+                        streamSeq++
+                    }
+                }
+
                 val r = getFile(token, "model/outbox/$id.json", etag)
                 etag = r.etag ?: etag
                 // 额度见底就放慢，别把一小时的配额吃在一句等待上
@@ -460,6 +503,16 @@ class YuanbaoRelayModel : ChatModel {
             throw ModelError.Server(408, "元宝还没有回仓（$id）")
         }
 
+    /** 当前打开的 Mika 对话 id。拿不到就归 _legacy，保证旧请求也能被隔离到同一条线。 */
+    private fun currentThread(): String = runCatching {
+        val ctx = YuanbaoRuntime.context()
+        val store = ConversationStore(ctx)
+        when (val cur = store.currentChat()) {
+            is CurrentChat.Open -> cur.id
+            else -> "_legacy"
+        }
+    }.getOrDefault("_legacy")
+
     /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
     private fun buildRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): String =
         buildJsonObject {
@@ -468,6 +521,10 @@ class YuanbaoRelayModel : ChatModel {
             put("repo", REPO)
             put("branch", BRANCH)
             put("model", "yuanbao")
+            // 一个 Mika 对话 = 一个 thread。打工对话按它认领，互不串台。
+            // complete() 签名里没有 conversationId，只能从 ConversationStore 取当前打开的对话；
+            // 拿不到就归 _legacy（旧请求也落这里），至少不会把多个对话混成一条队列。
+            put("thread", currentThread())
             put("system", system)
             put("messages", buildJsonArray {
                 messages.forEach { m ->

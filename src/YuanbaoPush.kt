@@ -104,10 +104,15 @@ object YuanbaoPush {
 
     /** 写进用户此刻所在的对话；还没进过任何对话就新开一个并切过去。 */
     private fun post(payload: JSONObject, id: String) {
-        val cur = store.currentChat()
-        val conversationId = when (cur) {
-            is CurrentChat.Open -> cur.id
-            else -> store.newConversation().also { store.setCurrent(CurrentChat.Open(it)) }
+        // 打工对话主动插的话带 thread：只落到它认领的那个 Mika 对话，不串到用户当前所在的其他对话。
+        // 没带 thread 的旧消息维持原行为（插到用户此刻所在的对话）。
+        val wanted = payload.optString("thread").takeIf { it.isNotBlank() && it != "_legacy" }
+        val conversationId = wanted ?: run {
+            val cur = store.currentChat()
+            when (cur) {
+                is CurrentChat.Open -> cur.id
+                else -> store.newConversation().also { store.setCurrent(CurrentChat.Open(it)) }
+            }
         }
         val root = dirs.workspace(WorkspaceKey.Conversation(conversationId))
         val text = payload.optString("text").trim()
