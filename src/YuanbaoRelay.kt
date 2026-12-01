@@ -16,6 +16,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +98,9 @@ private const val POLL_MS = 15_000L
 private const val WAIT_MS = 20 * 60_000L
 private const val MAX_IMAGE_EDGE = 1400
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+
+/** GitHub 响应；waitMs 来自 Retry-After / X-RateLimit-Reset，限流时按服务端说的等。 */
+private data class Resp(val code: Int, val body: String, val etag: String?, val waitMs: Long = 0L)
 
 /** 进程里的 Application 引用。ProviderStore 在 Application 里创建，MainActivity 启动时补一次。 */
 object YuanbaoRuntime {
@@ -169,6 +174,7 @@ class YuanbaoTokenStore(private val context: Context = YuanbaoRuntime.context())
 @Composable
 fun YuanbaoTokenScreen(onSaved: () -> Unit) {
     val context = LocalContext.current
+    val store = remember(context) { YuanbaoTokenStore(context) }
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
     var shown by remember { mutableStateOf(false) }
@@ -181,7 +187,6 @@ fun YuanbaoTokenScreen(onSaved: () -> Unit) {
         checking = true; hint = ""; error = null
         scope.launch {
             val (ok, msg) = withContext(Dispatchers.IO) {
-                val store = YuanbaoTokenStore(context)
                 store.verify(text).also { (good, _) -> if (good) store.save(text) }
             }
             withContext(Dispatchers.Main) {
@@ -191,7 +196,9 @@ fun YuanbaoTokenScreen(onSaved: () -> Unit) {
         }
     }
 
-    MaterialTheme(colorScheme = darkColorScheme()) {
+    MaterialTheme(
+        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme(),
+    ) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -239,12 +246,22 @@ fun YuanbaoTokenScreen(onSaved: () -> Unit) {
     }
 }
 
+/** roles 反序列化可能带回旧的主模型组、备援链；留着会让 failover 切到没有凭据的模型。 */
+private fun RoleChoices.withYuanbao(mainId: String): RoleChoices = copy(
+    main = mainId,
+    mainGroup = null,
+    vision = RoleChoice.SameAsMain,
+    light = RoleChoice.SameAsMain,
+    mainFallbacks = emptyList(),
+    visionFallbacks = emptyList(),
+    lightFallbacks = emptyList(),
+)
+
 /** 启动后注入内置主模型：红字「还没有能用的模型」自动消失，三个用途都指向元宝。 */
 fun ProviderStore.ensureYuanbao() {
-    if (_configs.value.any { it.providerId == YUANBAO_PROVIDER_ID }) {
-        // 老版本可能留下过别的主模型选择，统一拨回元宝
-        val main = _configs.value.first { it.providerId == YUANBAO_PROVIDER_ID }
-        if (_roles.value.main != main.id) _roles.value = _roles.value.copy(main = main.id, vision = RoleChoice.SameAsMain, light = RoleChoice.SameAsMain)
+    val existing = _configs.value.firstOrNull { it.providerId == YUANBAO_PROVIDER_ID }
+    if (existing != null) {
+        _roles.value = _roles.value.withYuanbao(existing.id)
         return
     }
     val cfg = ProviderConfig(
@@ -267,7 +284,7 @@ fun ProviderStore.ensureYuanbao() {
         kind = ProviderConfig.Kind.OpenAiCompat, baseUrl = "https://api.github.com",
     )
     _configs.value = _configs.value + cfg
-    _roles.value = _roles.value.copy(main = cfg.id, vision = RoleChoice.SameAsMain, light = RoleChoice.SameAsMain)
+    _roles.value = _roles.value.withYuanbao(cfg.id)
     YuanbaoDiag.note("内置主模型已注入")
 }
 
@@ -321,13 +338,16 @@ class YuanbaoRelayModel : ChatModel {
             val deadline = System.currentTimeMillis() + WAIT_MS
             while (System.currentTimeMillis() < deadline) {
                 delay(POLL_MS)
-                val (code, body, newEtag) = getFile(token, "model/outbox/$id.json", etag)
-                etag = newEtag ?: etag
-                if (code < 0 || code == 304 || code == 404) continue
-                if (code == 401) throw ModelError.Auth()
-                if (code == 403 || code == 429) { delay(60_000); continue }
-                if (code != 200) throw ModelError.Server(code, body.take(200))
-                val raw = decodeContent(body) ?: continue
+                val r = getFile(token, "model/outbox/$id.json", etag)
+                etag = r.etag ?: etag
+                if (r.code < 0 || r.code == 304 || r.code == 404) continue
+                if (r.code == 401) throw ModelError.Auth()
+                if (r.code == 403 || r.code == 429) {
+                    delay(r.waitMs.coerceIn(1_000L, 300_000L))
+                    continue
+                }
+                if (r.code != 200) throw ModelError.Server(r.code, r.body.take(200))
+                val raw = decodeContent(r.body) ?: continue
                 val reply = parseReply(raw)
                 YuanbaoDiag.note("请求 $id 收到回执（parts=${reply.parts.size}）")
                 return@withContext reply
@@ -511,7 +531,9 @@ class YuanbaoRelayModel : ChatModel {
                 put("branch", BRANCH)
                 sha?.let { put("sha", it) }
             }.toString()
-            val (code, text, _) = call(token, path, "PUT", body)
+            val r = call(token, path, "PUT", body)
+            val code = r.code
+            val text = r.body
             if (code in 200..299) return
             if (code == 422 && attempt == 0) {
                 sha = existingSha(token, path) ?: sha
@@ -522,17 +544,15 @@ class YuanbaoRelayModel : ChatModel {
     }
 
     private fun existingSha(token: String, path: String): String? {
-        val (code, body, _) = call(token, path, "GET")
-        if (code != 200) return null
+        val r = call(token, path, "GET")
+        if (r.code != 200) return null
         return runCatching {
-            JSON.parseToJsonElement(body).jsonObject["sha"]?.jsonPrimitive?.content
+            JSON.parseToJsonElement(r.body).jsonObject["sha"]?.jsonPrimitive?.content
         }.getOrNull()
     }
 
-    private fun getFile(token: String, path: String, etag: String?): Triple<Int, String, String?> {
-        val (code, body, newEtag) = call(token, path, "GET", etag = etag)
-        return Triple(code, body, newEtag)
-    }
+    private fun getFile(token: String, path: String, etag: String?): Resp =
+        call(token, path, "GET", etag = etag)
 
     private fun decodeContent(body: String): String? = runCatching {
         val obj = JSON.parseToJsonElement(body).jsonObject
@@ -558,7 +578,7 @@ class YuanbaoRelayModel : ChatModel {
         else -> ModelError.Server(code, "$path: ${body.take(240)}")
     }
 
-    private fun call(token: String, path: String, method: String, body: String? = null, etag: String? = null): Triple<Int, String, String?> {
+    private fun call(token: String, path: String, method: String, body: String? = null, etag: String? = null): Resp {
         val url = "$API/$path" + if (method == "GET") "?ref=$BRANCH" else ""
         val builder = Request.Builder().url(url)
             .header("Authorization", "Bearer $token")
@@ -570,10 +590,16 @@ class YuanbaoRelayModel : ChatModel {
         else builder.method(method, body.toRequestBody("application/json; charset=utf-8".toMediaType()))
         return try {
             http.newCall(builder.build()).execute().use { r ->
-                Triple(r.code, r.body?.string().orEmpty(), r.header("ETag"))
+                val waitMs = if (r.code == 403 || r.code == 429) {
+                    val retryAfter = r.header("Retry-After")?.trim()?.toLongOrNull()?.times(1000L)
+                    val reset = r.header("X-RateLimit-Reset")?.trim()?.toLongOrNull()
+                        ?.times(1000L)?.minus(System.currentTimeMillis())?.coerceAtLeast(0L)
+                    retryAfter ?: reset ?: 60_000L
+                } else 0L
+                Resp(r.code, r.body?.string().orEmpty(), r.header("ETag"), waitMs)
             }
         } catch (e: java.io.IOException) {
-            Triple(-1, e.message.orEmpty(), null)
+            Resp(-1, e.message.orEmpty(), null, 0L)
         }
     }
 

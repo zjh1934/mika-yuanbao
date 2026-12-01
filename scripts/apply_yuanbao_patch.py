@@ -68,10 +68,11 @@ patch(
     """        val store = ProviderStore.get(this)
         setContent {
 """,
-    """        val store = ProviderStore.get(this)
-        YuanbaoRuntime.init(this)
+    """        YuanbaoRuntime.init(this)
+        val store = ProviderStore.get(this)
+        val needToken = !YuanbaoTokenStore(this).ready()
         setContent {
-            if (!YuanbaoTokenStore(this@MainActivity).ready()) {
+            if (needToken) {
                 YuanbaoTokenScreen(onSaved = { recreate() })
                 return@setContent
             }
