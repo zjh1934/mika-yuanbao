@@ -318,6 +318,8 @@ class YuanbaoRelayModel : StreamingChatModel {
     )
 
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ModelReply>>()
+    // 一个对话只生成一次入职卡：别让几十轮逐步循环每轮都多打两次 GitHub GET
+    private val invited = ConcurrentHashMap.newKeySet<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http get() = ProviderStore.modelHttp
 
@@ -431,7 +433,7 @@ class YuanbaoRelayModel : StreamingChatModel {
 
     /** 只新建：给这个 Mika 对话生成一张专属入职卡，经 YuanbaoPush 回到同一个对话气泡里。 */
     private fun ensureInvite(token: String, tid: String) {
-        if (tid.isBlank() || tid == "_legacy") return
+        if (tid.isBlank() || tid == "_legacy" || !invited.add(tid)) return
         runCatching {
             val pushPath = "push/invite-$tid.json"
             if (existingSha(token, pushPath) != null) return   // 守望也会写同一份，幂等
