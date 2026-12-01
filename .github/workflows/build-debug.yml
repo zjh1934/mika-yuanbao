@@ -104,6 +104,9 @@ jobs:
           set -e
           APK=$(find upstream/app/build/outputs/apk -name '*.apk' | head -1)
           test -n "$APK" || { echo "::error::no apk produced"; exit 1; }
+          FRIENDLY="Mika-yuanbao-${{ inputs.release_tag || github.ref_name }}.apk"
+          cp "$APK" "$(dirname "$APK")/$FRIENDLY"
+          APK="$(dirname "$APK")/$FRIENDLY"
           sha256sum "$APK" > "$APK.sha256"
           echo "path=$APK" >> "$GITHUB_OUTPUT"
           echo "sum=$(cut -d' ' -f1 < "$APK.sha256")" >> "$GITHUB_OUTPUT"

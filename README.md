@@ -60,7 +60,7 @@ Mika 不是空的：它有 `AgentLoop`、`SystemPrompt.assemble()`、`ToolRegist
 | 包名 | `com.wangzan101.mika`（沿用上游，**永不修改**） |
 | 签名 | 固定 PKCS12（`signing/yuanbao.p12`），避免 CI 每次生成新 debug keystore 导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` |
 | 版本 | `versionCode=10000+构建号`，`versionName=0.1.52-yuanbao.N` |
-| 发布 | CI 直接发到 Releases，APK + `.sha256`，手机浏览器可下 |
+| 发布 | CI 直接发到 Releases，APK + `.sha256`，登录 GitHub 后可下 |
 
 见 `docs/固定包名与签名.md`、`RELEASE_NOTES.md`。
 
