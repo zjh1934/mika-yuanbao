@@ -8,7 +8,7 @@ on:
       upstream_ref:
         description: 'Mika 上游 commit / tag'
         required: false
-        default: 'HEAD'
+        default: '834f331afdd5f4d3e063da2fb49d13a3dac8fac7'
   push:
     branches: [main]
     paths: ['.github/workflows/build-debug.yml']
@@ -25,13 +25,18 @@ jobs:
       - name: Checkout this repo
         uses: actions/checkout@v4
 
-      - name: Checkout Mika upstream (pinned)
-        uses: actions/checkout@v4
-        with:
-          repository: wangzan101/Mika
-          ref: ${{ inputs.upstream_ref || 'HEAD' }}
-          path: upstream
-          fetch-depth: 1
+      # 公开仓，直接 clone；不用 actions/checkout 跨仓（它默认用 GITHUB_TOKEN，
+      # 只能访问本仓，跨仓会失败）。
+      - name: Fetch Mika upstream (pinned)
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || '834f331afdd5f4d3e063da2fb49d13a3dac8fac7' }}
+        run: |
+          set -e
+          git clone --filter=blob:none --no-checkout https://github.com/wangzan101/Mika.git upstream
+          cd upstream
+          git fetch --depth 1 origin "$UPSTREAM_REF" || git fetch --depth 1 origin main
+          git checkout FETCH_HEAD
+          echo "upstream HEAD = $(git rev-parse --short HEAD)"
 
       - name: Stage our overlay (resources only; chat wire-up is next)
         run: |
