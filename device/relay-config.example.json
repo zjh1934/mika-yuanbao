@@ -13,5 +13,9 @@
   "state_path": "state/state.json",
   "stop_path": "STOP",
   "mika_local_api": "http://127.0.0.1:<port>/api/v1/tasks",
+  "model_key": "<可选但推荐：手机侧高频逐步循环用的便宜/免费模型 Key；不填则只跑固化技能模板>",
+  "observation_policy": "tree-first",
+  "screenshot_to_repo": false,
+  "_note_loop": "读树/差分/截图/想/点/校验这条高频回路 100% 在设备内闭合；仓里只回传 state.loop 脱敏摘要，像素与控件树原文绝不进仓。",
   "_hard_boundary": "黑名单、验签公钥、kill switch 编译进 APK，不在此配置里，也不允许被仓内文本改写。"
 }

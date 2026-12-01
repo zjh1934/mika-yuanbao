@@ -24,6 +24,7 @@ Mika 是手和眼：后台虚拟屏、控件树、Agent Loop、逐步校验、�
 - **不要绕过 `ConfirmationGate`**。支付、验证码、社交外发、删除、改自身权限，命中即拒绝并记 `audit/`，不设「确认后可执行」例外。
 - **配置可热更，规矩不可**。`skills / knowledge / prompts / app_allowlist / debug_switches` 元宝可以随时改；`deny_by_default / hmac_public_key / kill_switch` 编译进 APK，改了要重打包并由本人安装。
 - **日志脱敏后才出域**。截图、OTP、手机号、银行卡、聊天正文，本地打码再写 `debug/`。
+- **高频感知回路不跨域**。读树/差分/截图/想/点/校验这条循环十几到几十次，全部在设备内闭合；**截图与控件树原文绝不写回中转仓**，只写 `state.loop` 的脱敏摘要（第几步、观察档位、累计 token、一句 `screen_summary`）。元宝不逐步驱动，只在任务边界/异常/确认/复盘出现。详见 `docs/感知循环.md`。
 
 ## 失败分类（写回执时必须归类）
 
