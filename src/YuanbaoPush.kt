@@ -102,6 +102,24 @@ object YuanbaoPush {
         }
     }
 
+    /**
+     * 入职卡只在手机本地生成，不写任何仓文件。
+     * 卡里带凭据；中转仓是公开的，含凭据的文本绝不能进仓。
+     * 复用 post（它按 thread 把气泡送进指定窗口），start 幂等，worker 线程调也安全。
+     */
+    fun showInvite(context: Context, tid: String, text: String) {
+        runCatching {
+            start(context)
+            val payload = JSONObject()
+                .put("by", "yuanbao")
+                .put("t", System.currentTimeMillis() / 1000)
+                .put("kind", "invite")
+                .put("thread", tid)
+                .put("text", text)
+            post(payload, "invite-$tid")
+        }
+    }
+
     /** 写进用户此刻所在的对话；还没进过任何对话就新开一个并切过去。 */
     private fun post(payload: JSONObject, id: String) {
         // 打工对话主动插的话带 thread：只落到它认领的那个 Mika 对话，不串到用户当前所在的其他对话。

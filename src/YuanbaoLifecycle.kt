@@ -38,36 +38,38 @@ object YuanbaoLifecycle {
     /** 最近一次确定下来的窗口 id。currentChat() 短暂变成 Fresh / null 时兜底，
      *  免得同一个窗口里的一句话被归进 _legacy、跟别的窗口串台。 */
     @Volatile private var lastOpenTid: String? = null
-    /** 卡确实写进仓了才记；首启还没填 token 的那次空跑不算，后面会重试。 */
+    /** 卡在手机里真的生成了才记；首启还没填 token 的那次空跑不算，后面会重试。 */
     private val cardOk = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     fun lastOpenTid(): String? = lastOpenTid
 
     /**
-     * 用户「新建一个对话窗口」的那一刻（ConversationStore.setCurrent 变成 Open）调用。
-     * 卡在窗口创建时就发，不等第一句话；窗口里来来回回发多少句都不再发第二张。
-     * setCurrent 是 @Synchronized，这里只往 worker 丢一个任务立刻返回。
+     * 用户「新建一个对话窗口」的那一刻调用：newConversation() 生成 id 时、
+     * 或 setCurrent(Open) 切到某个窗口时。覆盖加号、右上角、侧栏、定时、分支等所有入口。
+     *
+     * 卡直接生成在手机本地那个窗口里（YuanbaoPush.showInvite），**不写任何仓文件**：
+     * 卡里带凭据，中转仓是公开的，明文凭据绝不能进仓。
+     * 仓里只留一份不含凭据的窗口元信息，供守望 GC 与审计。
+     *
+     * 窗口里来来回回发多少句、办多少件事，都只发这一张卡。
+     * newConversation / setCurrent 都是同步调用，这里只往 worker 丢任务立刻返回。
      */
     fun onOpened(tid: String) {
         if (tid.isBlank() || tid == "_legacy" || cardOk.contains(tid)) return
         lastOpenTid = tid
         worker.execute {
             runCatching {
-                val token = YuanbaoTokenStore().token() ?: return@runCatching
+                val ctx = YuanbaoRuntime.context()
+                val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
+                // ① 本地气泡：含 tid + 凭据，只显示在这台手机的这个窗口里
+                YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
+                // ② 仓里只留元信息，无任何凭据
                 val meta = JSONObject()
                     .put("tid", tid)
                     .put("ts", System.currentTimeMillis() / 1000)
                     .put("how", "python3 desk.py join $tid")
                     .toString()
                 putIfAbsent(token, "work/invites/$tid.json", meta, 3)
-                val body = JSONObject()
-                    .put("by", "yuanbao")
-                    .put("t", System.currentTimeMillis() / 1000)
-                    .put("kind", "invite")
-                    .put("thread", tid)          // YuanbaoPush 按它送回这个窗口
-                    .put("text", InviteCard.render(tid, token))
-                    .toString()
-                putIfAbsent(token, "push/invite2-$tid.json", body, 3)
                 cardOk.add(tid)
                 YuanbaoDiag.note("窗口已开，入职卡就位：$tid")
             }.onFailure { YuanbaoDiag.note("窗口卡没写成：${it.javaClass.simpleName}") }

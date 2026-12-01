@@ -460,6 +460,30 @@ class YuanbaoRelayModel : StreamingChatModel {
             YuanbaoDiag.note("请求 $id 写入中（messages=${messages.size}, tools=${tools.size}）")
 
             putFile(token, "model/inbox/$id.json", request)
+            // 打工对话直接读这一份，守望不再高频扫仓 —— 高频轮询 + PAT 才是配额/风控的根源。
+            // 一个窗口一份 next_round，窗口里来来回回多少句、多少件活都覆盖成最新一轮；
+            // 消息本体仍是每 rid 一个文件、只新建不覆盖。
+            runCatching {
+                val tid = currentThread()
+                val base = Json.parseToJsonElement(request).jsonObject
+                val page = buildJsonObject {
+                    base.forEach { (k, v) -> put(k, v) }
+                    put("rid", id)
+                    put("thread", tid)
+                    put("task_step", 1)
+                    put("user", lastUserText(messages))
+                    put("claimed", false)
+                    put("output_shape", buildJsonObject {
+                        put("end", "{\"parts\":[{\"type\":\"text\",\"text\":\"……\"}],\"stop_reason\":\"EndTurn\"}")
+                        put("act", "{\"parts\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"工具名\",\"arguments\":\"{}\"}],\"stop_reason\":\"ToolUse\"}")
+                    })
+                    put("task_state", buildJsonObject {
+                        put("status", "working")
+                        put("step", 1)
+                    })
+                }.toString()
+                putFile(token, "threads/$tid/next_round.json", page)
+            }.onFailure { YuanbaoDiag.note("下一轮写仓没成：${it.javaClass.simpleName}") }
             YuanbaoDiag.note("请求 $id 已进仓，等回执")
 
             var etag: String? = null
@@ -530,6 +554,17 @@ class YuanbaoRelayModel : StreamingChatModel {
         }
 
     /** 当前打开的 Mika 对话 id。拿不到就归 _legacy，保证旧请求也能被隔离到同一条线。 */
+    /** 这一轮用户说了什么，给打工对话一眼看清，不用从 messages 里翻。 */
+    private fun lastUserText(messages: List<Message>): String {
+        for (m in messages.asReversed()) {
+            if (!m.role.name.equals("USER", ignoreCase = true)) continue
+            val t = m.parts.filterIsInstance<Part.Text>()
+                .joinToString(" ") { it.text }.trim()
+            if (t.isNotBlank()) return t.take(500)
+        }
+        return ""
+    }
+
     private fun currentThread(): String = runCatching {
         val ctx = YuanbaoRuntime.context()
         val store = ConversationStore(ctx)

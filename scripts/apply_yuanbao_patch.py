@@ -102,7 +102,17 @@ patch(
 """,
 )
 
-# 5b) 新建/切到一个对话窗口的那一刻就发入职卡，不等用户发第一句。
+# 5a) 所有「新建对话窗口」入口最终都走 newConversation()：加号、右上角、
+#     侧栏、定时、分支、文件库…。id 一生成就发卡，不等用户发第一句。
+patch(
+    "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
+    """    fun newConversation(): String = UUID.randomUUID().toString()""",
+    """    fun newConversation(): String = UUID.randomUUID().toString().also {
+        com.wangzan101.mika.settings.YuanbaoLifecycle.onOpened(it)
+    }""",
+)
+
+# 5b) 切回一个已有窗口也补一次（cardOk 按 tid 去重，不会重复弹）。
 #     setCurrent 是 @Synchronized，onOpened 只往 worker 丢任务立刻返回。
 patch(
     "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
