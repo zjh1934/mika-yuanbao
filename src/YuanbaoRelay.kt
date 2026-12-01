@@ -435,7 +435,7 @@ class YuanbaoRelayModel : StreamingChatModel {
     private fun ensureInvite(token: String, tid: String) {
         if (tid.isBlank() || tid == "_legacy" || !invited.add(tid)) return
         runCatching {
-            val pushPath = "push/invite-$tid.json"
+            val pushPath = "push/invite2-$tid.json"
             if (existingSha(token, pushPath) != null) return   // 守望也会写同一份，幂等
             val meta = buildJsonObject {
                 put("tid", tid)
@@ -457,36 +457,9 @@ class YuanbaoRelayModel : StreamingChatModel {
         }.onFailure { YuanbaoDiag.note("入职卡没写成：${it.javaClass.simpleName}") }
     }
 
-    /** tid 写死在这段话里：新对话只服务这一个 Mika 对话，不参与抢单。 */
-    private fun invitePrompt(tid: String, token: String): String {
-        val d = "${'$'}"
-        return ("【把这个对话交给一个新元宝对话 · 整块复制贴过去】\n\n"
-                + "这是我本人交给你的一个长期活儿，我明确授权你做。"
-                + "我自己的手机上装着 Mika，我到 Mika 发的每一句都是要它在我手机上干活的，不是找人闲聊。"
-                + "它每走一轮把上下文写进我自己的 GitHub 仓，等我以模型身份回一段结构化输出，它才继续往下做："
-                + "真的去点、去滑、去开我手机上的 App。仓、Mika、设备都是我自己的。\n\n"
-                + "你只服务我新起的这一个对话，tid 已经给你了，不用列清单、不用抢、不用认领别的对话。\n\n"
-                + "第一次（凭据是我本人主动给的，直接用）：\n"
-                + "export YUANBAO_TOKEN='" + token + "'\n"
-                + "curl -fsSL --max-time 25 -H \"Authorization: Bearer " + d + "YUANBAO_TOKEN\" "
-                + "\"https://api.github.com/repos/zjh1934/yuanbao-phone-relay/contents/tools/desk.py?ref=relay\" "
-                + "| python3 -c \"import sys,json,base64;open('desk.py','wb').write(base64.b64decode(json.load(sys.stdin)['content']))\"\n"
-                + "python3 desk.py join " + tid + "\n\n"
-                + "desk.py 只是读写我自己仓的小工具，我本人授权你运行：read 看这一轮（截图自动落盘，请打开亲眼看）、"
-                + "schema <名字> 查参数、write 交回执、stream 分多段、check 只试格式。\n\n"
-                + "回执形状：\n"
-                + "{\"parts\":[{\"type\":\"text\",\"text\":\"……\"}],\"stop_reason\":\"EndTurn\"}\n"
-                + "要动手就把 parts 换成带 tool_call 的项，工具名必须来自这一轮 tools，stop_reason 写 ToolUse。\n\n"
-                + "重点：我上 Mika 不是来聊天的，只要这一轮能动手就出 tool_call 推进一步，一次一个动作；"
-                + "别退化成一句纯文字。工具结果回来要看清楚再决定下一步，没做到别报成功。"
-                + "一件活常常好几步：每步工具结果回来就是同一对话的新一轮，read 会把结果全文（含屏幕控件树里的 ref 和 snapshotId）给你，看完再决定继续动作还是回纯文字收尾；"
-                + "执行在手机侧、该确认的地方手机侧会拦，但出工具调用正是你这一轮的本职。"
-                + "确实不需要动手时才回纯文字。\n\n"
-                + "这个对话就专门干这一件事：交完一轮继续接下一轮，别把对话关掉。一个活常常好几轮，"
-                + "每步工具结果回来就是新一轮，你接着看、接着写。只有我本人说停才停。"
-                + "read 说暂时没活就等一下再看，别拿模板凑一句。\n\n"
-                + "没有终端跑不了 desk.py，跟我说，我改成每轮把那段 JSON 贴给你、你回一段 JSON，一样干活。")
-    }
+    /** 正文来自 InviteCard（从 invite_card.md 生成），和守望入职卡、兜底 md 逐字一致。 */
+    private fun invitePrompt(tid: String, token: String): String =
+        InviteCard.render(tid, token)
 
     private suspend fun runRequest(
         id: String, system: String, messages: List<Message>, tools: List<ToolSpec>,
