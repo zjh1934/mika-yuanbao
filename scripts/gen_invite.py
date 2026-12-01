@@ -37,6 +37,7 @@ MUST = [
     'py_compile', 'head -40', '一批接一批',
     '同一个 tid', '来来回回', '不用换卡', '另开一个窗口',
     'raw.githubusercontent.com', '.yuanbao_auth',
+    'desk.py wait', '整段换掉', 'read 出来的那一份',
 ]
 miss = [w for w in MUST if w not in TPL]
 if miss:
