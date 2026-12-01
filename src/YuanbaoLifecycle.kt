@@ -1,13 +1,19 @@
 package com.wangzan101.mika.settings
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
+import android.widget.Toast
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.chat.CurrentChat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
 
@@ -40,8 +46,47 @@ object YuanbaoLifecycle {
     @Volatile private var lastOpenTid: String? = null
     /** 卡在手机里真的生成了才记；首启还没填 token 的那次空跑不算，后面会重试。 */
     private val cardOk = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /**
+     * 删掉当前窗口后 Mika 会自己 newConversation() 补一个空窗口。
+     * 那个窗口不该弹入职卡、也不该在仓里生成一个空 tid —— 否则「删一个、冒一个」，
+     * 用户就得反复删。这段时间内开启的窗口只给个标题，不发卡、不写仓。
+     */
+    @Volatile private var suppressOpenUntil = 0L
+
+    /** 删除清理的可见状态：开始 / 结束各给一次提示，用户不用盯着侧栏猜。 */
+    data class CleanupUi(val text: String, val busy: Boolean)
+    private val _cleanup = kotlinx.coroutines.flow.MutableStateFlow<CleanupUi?>(null)
+    val cleanup: kotlinx.coroutines.flow.StateFlow<CleanupUi?> = _cleanup
 
     fun lastOpenTid(): String? = lastOpenTid
+
+    private fun showToast(text: String) {
+        runCatching {
+            val app = YuanbaoRuntime.context()
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(app, text, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun emitCleanup(text: String, busy: Boolean, dismissAfterMs: Long = 0L) {
+        _cleanup.value = CleanupUi(text, busy)
+        showToast(text)
+        if (dismissAfterMs > 0) {
+            Handler(Looper.getMainLooper()).postDelayed({ _cleanup.value = null }, dismissAfterMs)
+        }
+    }
+
+    /** 给自动补位 / 刚新建的窗口一个默认标题，侧栏不再是一个没名字的幽灵。 */
+    private fun titleWindow(tid: String) {
+        runCatching {
+            val store = ConversationStore.shared(YuanbaoRuntime.context())
+            if (store.title(tid) == null) {
+                val label = "新对话 · " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                store.setTitle(tid, label)
+            }
+        }
+    }
 
     /**
      * 用户「新建一个对话窗口」的那一刻调用：newConversation() 生成 id 时、
@@ -54,14 +99,22 @@ object YuanbaoLifecycle {
      * 窗口里来来回回发多少句、办多少件事，都只发这一张卡。
      * newConversation / setCurrent 都是同步调用，这里只往 worker 丢任务立刻返回。
      */
-    fun onOpened(tid: String) {
+    fun onOpened(tid: String, force: Boolean = false) {
         if (tid.isBlank() || tid == "_legacy" || cardOk.contains(tid)) return
         lastOpenTid = tid
+        // 删除后自动补位：只给标题，不弹卡、不在仓里留空 tid
+        if (!force && System.currentTimeMillis() < suppressOpenUntil) {
+            worker.execute { titleWindow(tid) }
+            YuanbaoDiag.note("删除后自动补位，只给标题不发卡：$tid")
+            return
+        }
         worker.execute {
             runCatching {
                 val ctx = YuanbaoRuntime.context()
                 val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
-                // ① 本地气泡：含 tid + 凭据，只显示在这台手机的这个窗口里
+                // ① 先给个名字，侧栏不显示幽灵
+                titleWindow(tid)
+                // ② 本地气泡：含 tid + 凭据，只显示在这台手机的这个窗口里
                 YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
                 // ② 仓里只留元信息，无任何凭据
                 val meta = JSONObject()
@@ -79,9 +132,13 @@ object YuanbaoLifecycle {
     /** ConversationStore.delete() 第一行调用。只起一个排队任务，立刻返回。 */
     fun onDeleted(tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
+        // 删完当前窗口，Mika 会立刻补一个空窗口；抑制它弹卡，避免「删一个冒一个」
+        suppressOpenUntil = System.currentTimeMillis() + 1_500L
+        emitCleanup("正在删除对话并清理仓库记录…", busy = true)
         worker.execute {
             runCatching {
-                val token = YuanbaoTokenStore().token() ?: return@runCatching
+                val app = YuanbaoRuntime.context()
+                val token = YuanbaoTokenStore(app).token() ?: return@runCatching
                 val body = JSONObject()
                     .put("tid", tid)
                     .put("ts", System.currentTimeMillis() / 1000)
@@ -90,9 +147,35 @@ object YuanbaoLifecycle {
                     .toString()
                 // 只新建：重复删同一个对话不会覆盖，也不会误删守望刚清过的痕迹
                 putIfAbsent(token, "work/tombstones/$tid.json", body, 3)
-                lastIds = null      // 快照作废，等下一次请求重算
-                YuanbaoDiag.note("对话已删，墓碑已写：$tid")
-            }.onFailure { YuanbaoDiag.note("写墓碑没成：${it.javaClass.simpleName}") }
+
+                // 关键：删掉的窗口不会再有 complete()，旧代码要等「下一轮请求」才重算存活快照，
+                // 于是 work/conversations.json 里一直留着这个 tid，守望 GC 看见 alive 就不敢清。
+                // 这里立刻把 alive 快照里的这个 tid 拿掉，仓侧才能真正清干净。
+                val alive = mutableSetOf<String>()
+                runCatching {
+                    val store = ConversationStore.shared(app)
+                    store.list(includeArchived = true).forEach { alive += it.id }
+                    when (val cur = store.currentChat()) {
+                        is CurrentChat.Open -> alive += cur.id
+                        else -> Unit
+                    }
+                }
+                alive.remove(tid)
+                val snap = alive.toSet()
+                lastIds = snap
+                lastSync = System.currentTimeMillis()
+                val snapBody = JSONObject()
+                    .put("ts", System.currentTimeMillis() / 1000)
+                    .put("by", "mika-app")
+                    .put("alive", JSONArray(snap.sorted()))
+                    .toString()
+                put(token, CONVOS, snapBody, 3)
+                YuanbaoDiag.note("对话已删，墓碑已写、存活快照已更新：$tid")
+                emitCleanup("已删除，仓库里这个窗口的记录正在清空", busy = false, dismissAfterMs = 2_600L)
+            }.onFailure {
+                YuanbaoDiag.note("写墓碑没成：${it.javaClass.simpleName}")
+                emitCleanup("清理暂时没成，稍后会自动重试", busy = false, dismissAfterMs = 2_600L)
+            }
         }
     }
 
