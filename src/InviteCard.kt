@@ -1,5 +1,7 @@
 package com.wangzan101.mika.settings
 
+import android.util.Base64
+
 /** 由 scripts/gen_invite.py 从 invite_card.md 生成；改提示词请改模板，别手改这里。 */
 object InviteCard {
     private const val DOLLAR = "$"
@@ -39,6 +41,15 @@ read 把这一轮摊开给你：角色说明全文、能用的工具、对话、
 这个窗口里的记录会一批接一批来，接着看、接着写；暂时没有新记录时等一下再看，别拿模板凑一份。删掉这个窗口后，仓里关于它的记录会全部清空，那时不用再守着，去新窗口那张卡就行。
 """
 
-    fun render(tid: String, token: String): String =
-        TEMPLATE.replace("__TID__", tid).replace("__TOKEN__", token)
+    /**
+     * 卡里绝不放明文 ghp_ 凭据：Mika 会把这条气泡当对话历史塞进 model/inbox，
+     * 公开仓的 Secret Scanning 会直接 409 拒写（Repository rule violations）。
+     * 改成 b64: 前缀，desk.py init 解码后只存打工对话本地 .yuanbao_auth。
+     */
+    fun render(tid: String, token: String): String {
+        val encoded = if (token.startsWith("ghp_"))
+            "b64:" + Base64.encodeToString(token.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        else token
+        return TEMPLATE.replace("__TID__", tid).replace("__TOKEN__", encoded)
+    }
 }

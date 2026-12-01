@@ -554,6 +554,23 @@ class YuanbaoRelayModel : StreamingChatModel {
         }
 
     /** 当前打开的 Mika 对话 id。拿不到就归 _legacy，保证旧请求也能被隔离到同一条线。 */
+    /**
+     * 写进公开仓之前脱敏：Mika 会把「入职卡」那条气泡当对话历史塞进 messages，
+     * 卡里含凭据 → GitHub Secret Scanning 直接 409 拒写（截图里那个
+     * "Repository rule violations / GITHUB_PERSONAL_ACCESS_TOKEN"）。
+     * 卡整段不进仓，任何 PAT / b64 凭据串都打码。打工对话不需要看卡。
+     */
+    private fun redactForRepo(text: String): String {
+        if (text.contains("这批记录来自同一个 Mika 对话窗口") ||
+            text.contains("desk.py init") ||
+            text.contains(".yuanbao_auth")) {
+            return "[入职卡已在本机窗口展示，内容不写仓]"
+        }
+        var t = Regex("ghp_[A-Za-z0-9]{20,}").replace(text, "<REDACTED>")
+        t = Regex("b64:[A-Za-z0-9+/=]{40,}").replace(t, "<REDACTED>")
+        return t
+    }
+
     /** 这一轮用户说了什么，给打工对话一眼看清，不用从 messages 里翻。 */
     private fun lastUserText(messages: List<Message>): String {
         for (m in messages.asReversed()) {
@@ -597,7 +614,7 @@ class YuanbaoRelayModel : StreamingChatModel {
                         putJsonArray("parts") {
                             m.parts.forEach { p ->
                                 when (p) {
-                                    is Part.Text -> addJsonObject { put("type", "text"); put("text", p.text) }
+                                    is Part.Text -> addJsonObject { put("type", "text"); put("text", redactForRepo(p.text)) }
                                     is Part.Image -> addJsonObject {
                                         val (data, mime) = shrinkImage(p.pngBase64, p.mime)
                                         put("type", "image")

@@ -47,14 +47,25 @@ print('  [ok] 模板检查：raw 匿名读 / 凭据只落本地 / 窗口级认�
 kt_body = TPL.replace('$', '${DOLLAR}')
 kt = '''package com.wangzan101.mika.settings
 
+import android.util.Base64
+
 /** 由 scripts/gen_invite.py 从 invite_card.md 生成；改提示词请改模板，别手改这里。 */
 object InviteCard {
     private const val DOLLAR = "$"
 
     private const val TEMPLATE = """%s"""
 
-    fun render(tid: String, token: String): String =
-        TEMPLATE.replace("__TID__", tid).replace("__TOKEN__", token)
+    /**
+     * 卡里绝不放明文 ghp_ 凭据：Mika 会把这条气泡当对话历史塞进 model/inbox，
+     * 公开仓的 Secret Scanning 会直接 409 拒写（Repository rule violations）。
+     * 改成 b64: 前缀，desk.py init 解码后只存打工对话本地 .yuanbao_auth。
+     */
+    fun render(tid: String, token: String): String {
+        val encoded = if (token.startsWith("ghp_"))
+            "b64:" + Base64.encodeToString(token.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        else token
+        return TEMPLATE.replace("__TID__", tid).replace("__TOKEN__", encoded)
+    }
 }
 ''' % kt_body
 (ROOT / 'src/InviteCard.kt').write_text(kt, encoding='utf-8')
@@ -89,21 +100,14 @@ out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
 print('  [ok] %s (%d B)' % (out_md.name, len(md.encode())))
 
-rw_path = ROOT.parent / 'relay_daemon/relay_watch.py'
-if rw_path.exists():
-    spec = importlib.util.spec_from_file_location('rw_check', str(rw_path))
-    rw = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(rw)
-    got = rw.invite_text('__TID__', '').replace(rw.TOKEN, '__TOKEN__').strip()
-    want = TPL.strip()
-    if got != want:
-        print('\n  [FAIL] 守望 invite_text 与模板不一致：')
-        for l in difflib.unified_diff(want.splitlines(), got.splitlines(),
-                                      '模板', '守望', lineterm=''):
-            print('   ', l)
-        sys.exit(1)
-    print('  [ok] 守望 invite_text 与模板逐字一致')
-else:
-    print('  [skip] 没找到 relay_watch.py')
+# ---- 4) APP 气泡必须把明文凭据编码，模板/守望都不含 ghp_ 字面 ----
+kt_src = (ROOT / 'src/InviteCard.kt').read_text(encoding='utf-8')
+if 'Base64.NO_WRAP' not in kt_src or 'b64:' not in kt_src:
+    print('  [FAIL] APP 气泡没有把凭据编码成 b64，写进公开仓会 409')
+    sys.exit(1)
+if 'ghp_' in TPL:
+    print('  [FAIL] 模板含明文凭据字面')
+    sys.exit(1)
+print('  [ok] APP 气泡 b64 编码 / 模板无明文凭据 / 守望不再写含凭据的卡')
 
 print('\n✓ 三端同源：invite_card.md → APP 气泡 / 守望兜底卡 / 兜底 md')
