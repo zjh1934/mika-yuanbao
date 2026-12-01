@@ -482,7 +482,6 @@ class YuanbaoRelayModel : StreamingChatModel {
                 val base = Json.parseToJsonElement(request).jsonObject
                 val page = buildJsonObject {
                     base.forEach { (k, v) -> put(k, v) }
-                    observationMeta(base).forEach { (k, v) -> put(k, v) }
                     put("rid", id)
                     put("thread", tid)
                     put("seq", seq)
@@ -610,57 +609,31 @@ class YuanbaoRelayModel : StreamingChatModel {
     }.getOrDefault("_legacy")
 
     /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
-    /**
-     * 把「这一轮到底看到了什么」写成元字段随轮次进仓。
-     * 不复制截图字节（messages 里已有），只标：最近一帧在哪条消息、是不是当前屏、
-     * 最新 snapshotId、以及上一步观测的质量/失败原因。打工对话据此分清当前帧和
-     * 几秒前的旧帧，不再拿旧画面去点新按钮；treeQuality partial / found:false 也会
-     * 被提到最前，而不是埋在几千字控件树里。
-     */
-    private fun observationMeta(base: JsonObject): JsonObject {
-        val msgs = base["messages"]?.jsonArray ?: buildJsonArray { }
-        var lastImage = -1
-        var lastImageSid = ""
-        var lastMsgHasImage = false
-        var snapshotId = ""
-        val flags = LinkedHashMap<String, String>()
-        msgs.forEachIndexed { idx, el ->
-            val parts = el.jsonObject["parts"]?.jsonArray ?: buildJsonArray { }
-            var has = false
-            parts.forEach { pe ->
-                val part = pe.jsonObject
-                when (part["type"]?.jsonPrimitive?.content) {
-                    "image" -> {
-                        has = true
-                        lastImage = idx
-                        lastImageSid = part["screenshot_id"]?.jsonPrimitive?.content
-                            ?: part["screenshotId"]?.jsonPrimitive?.content ?: ""
-                    }
-                    "tool_result" -> {
-                        val c = part["content"]?.jsonPrimitive?.content.orEmpty()
-                        Regex("\"snapshotId\"\\s*:\\s*\"([^\"]+)\"").find(c)?.let {
-                            snapshotId = it.groupValues[1]
-                        }
-                        listOf("treeQuality", "imageReason", "readable", "found", "reason",
-                               "total", "truncated", "screenChangedDuringRead",
-                               "screenshotId").forEach { k ->
-                            Regex("\"$k\"\\s*:\\s*(\"[^\"]*\"|true|false|\\d+)")
-                                .find(c)?.let { flags[k] = it.groupValues[1].trim('"') }
-                        }
-                    }
+    /** 最近一帧截图在 messages 里的位置；没有图返回 -1。 */
+    private fun frameIndexOf(messages: List<Message>): Int {
+        var last = -1
+        messages.forEachIndexed { i, m ->
+            if (m.parts.any { it is Part.Image }) last = i
+        }
+        return last
+    }
+
+    /** 最后一条消息是否带截图：false 表示最近一帧是旧画面，不是当前屏。 */
+    private fun lastMsgHasImage(messages: List<Message>): Boolean =
+        messages.lastOrNull()?.parts?.any { it is Part.Image } == true
+
+    /** 本轮工具结果里最后一个 snapshotId，供回执引用时核对。 */
+    private fun latestSnapshot(messages: List<Message>): String {
+        var snap = ""
+        val re = Regex("\"snapshotId\"\\s*:\\s*\"([^\"]+)\"")
+        messages.forEach { m ->
+            m.parts.forEach { p ->
+                if (p is Part.ToolResult) {
+                    re.find(p.content)?.let { snap = it.groupValues[1] }
                 }
             }
-            if (idx == msgs.size - 1) lastMsgHasImage = has
         }
-        return buildJsonObject {
-            put("frame_index", lastImage)
-            put("frame_is_current", lastMsgHasImage)
-            put("frame_screenshot_id", lastImageSid)
-            put("latest_snapshot_id", snapshotId)
-            put("observation_flags", buildJsonObject {
-                flags.forEach { (k, v) -> put(k, v) }
-            })
-        }
+        return snap
     }
 
     private fun buildRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): String =
@@ -675,6 +648,11 @@ class YuanbaoRelayModel : StreamingChatModel {
             // 拿不到就归 _legacy（旧请求也落这里），至少不会把多个对话混成一条队列。
             put("thread", currentThread())
             put("system", system)
+            // 观测元信息：不复制截图字节，只标清「最近一帧在哪、是不是当前屏、
+            // 本轮最新 snapshotId」。打工对话据此不会拿旧画面去点新按钮。
+            put("frame_index", frameIndexOf(messages))
+            put("frame_is_current", lastMsgHasImage(messages))
+            put("latest_snapshot_id", latestSnapshot(messages))
             put("messages", buildJsonArray {
                 messages.forEach { m ->
                     addJsonObject {
