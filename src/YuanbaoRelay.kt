@@ -463,6 +463,9 @@ class YuanbaoRelayModel : StreamingChatModel {
             // 这个 Mika 对话第一次发请求时，把它的专属入职卡推回同一个对话。
             // 新元宝对话拿卡里的 tid 直接 join，不用列清单、不用抢、不会被别的实例改回去。
             ensureInvite(token, currentThread())
+            // 真有请求 = 这确实是个对话窗口。补写凭证，哪怕开窗钩子把它误判成幽灵
+            // 而跳过了，打工对话 join 时也能核对上。只新建、幂等。
+            runCatching { YuanbaoLifecycle.ensureWindow(currentThread()) }
             val request = buildRequest(id, system, messages, tools)
             // 每轮真实工具字典写进日志：前台只有 4 个 desk 工具，后台才有 phone_*，
             // 之前把后台工具名下发给前台全回 unsupported，有这行一眼就能看出来
@@ -479,6 +482,7 @@ class YuanbaoRelayModel : StreamingChatModel {
                 val base = Json.parseToJsonElement(request).jsonObject
                 val page = buildJsonObject {
                     base.forEach { (k, v) -> put(k, v) }
+                    observationMeta(base).forEach { (k, v) -> put(k, v) }
                     put("rid", id)
                     put("thread", tid)
                     put("seq", seq)
@@ -606,6 +610,59 @@ class YuanbaoRelayModel : StreamingChatModel {
     }.getOrDefault("_legacy")
 
     /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
+    /**
+     * 把「这一轮到底看到了什么」写成元字段随轮次进仓。
+     * 不复制截图字节（messages 里已有），只标：最近一帧在哪条消息、是不是当前屏、
+     * 最新 snapshotId、以及上一步观测的质量/失败原因。打工对话据此分清当前帧和
+     * 几秒前的旧帧，不再拿旧画面去点新按钮；treeQuality partial / found:false 也会
+     * 被提到最前，而不是埋在几千字控件树里。
+     */
+    private fun observationMeta(base: JsonObject): JsonObject {
+        val msgs = base["messages"]?.jsonArray ?: buildJsonArray { }
+        var lastImage = -1
+        var lastImageSid = ""
+        var lastMsgHasImage = false
+        var snapshotId = ""
+        val flags = LinkedHashMap<String, String>()
+        msgs.forEachIndexed { idx, el ->
+            val parts = el.jsonObject["parts"]?.jsonArray ?: buildJsonArray { }
+            var has = false
+            parts.forEach { pe ->
+                val part = pe.jsonObject
+                when (part["type"]?.jsonPrimitive?.content) {
+                    "image" -> {
+                        has = true
+                        lastImage = idx
+                        lastImageSid = part["screenshot_id"]?.jsonPrimitive?.content
+                            ?: part["screenshotId"]?.jsonPrimitive?.content ?: ""
+                    }
+                    "tool_result" -> {
+                        val c = part["content"]?.jsonPrimitive?.content.orEmpty()
+                        Regex("\"snapshotId\"\\s*:\\s*\"([^\"]+)\"").find(c)?.let {
+                            snapshotId = it.groupValues[1]
+                        }
+                        listOf("treeQuality", "imageReason", "readable", "found", "reason",
+                               "total", "truncated", "screenChangedDuringRead",
+                               "screenshotId").forEach { k ->
+                            Regex("\"$k\"\\s*:\\s*(\"[^\"]*\"|true|false|\\d+)")
+                                .find(c)?.let { flags[k] = it.groupValues[1].trim('"') }
+                        }
+                    }
+                }
+            }
+            if (idx == msgs.size - 1) lastMsgHasImage = has
+        }
+        return buildJsonObject {
+            put("frame_index", lastImage)
+            put("frame_is_current", lastMsgHasImage)
+            put("frame_screenshot_id", lastImageSid)
+            put("latest_snapshot_id", snapshotId)
+            put("observation_flags", buildJsonObject {
+                flags.forEach { (k, v) -> put(k, v) }
+            })
+        }
+    }
+
     private fun buildRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): String =
         buildJsonObject {
             put("id", id)
