@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
-"""Mika 打工台客户端 —— 给一个零上下文、但**持续在岗**的新对话用。
+"""Mika 打工台客户端 —— 一个零上下文的新对话，认领一个 Mika 对话，然后一直在岗。
 
 只用 Python 标准库，不装任何东西，不需要懂 GitHub API，不需要读工程文档。
 
-    python3 desk.py read                  # 看当前这一轮（集中入口），并认领它
-    python3 desk.py schema <工具名>      # 按需查某一个工具的参数
-    python3 desk.py stream '一段话'      # 复杂任务分多段：边写边显示，先不收尾
-    python3 desk.py check '<JSON>'       # 只校验不提交
-    python3 desk.py write '<JSON>'       # 收尾这一轮（整条回执；有 stream 时自动补 final）
-    python3 desk.py say '……'             # 主动插一句话给用户
-    python3 desk.py daemon               # 常驻：后台一直盯着新轮次，直到 work/STOP.json 才停
+第一次（每个打工对话只做一次）：
+
+    python3 desk.py claim              # 自动认领一个还没人管的 Mika 对话
+    python3 desk.py claim <thread>     # 或明确认领某一个
+    python3 desk.py threads            # 看所有对话：谁被认领了、谁还空着
+
+之后每次被叫醒：
+
+    python3 desk.py read               # 看我认领的那个对话的当前一轮，并认领它
+    python3 desk.py schema <工具名>    # 按需查某一个工具的参数
+    python3 desk.py stream '一段话'    # 复杂任务分多段：边写边显示，先不收尾
+    python3 desk.py write '<JSON>'     # 收尾这一轮（有 stream 时自动补 final）
+    python3 desk.py check '<JSON>'     # 只校验不提交
+    python3 desk.py say '……'           # 主动插一句话（带 thread，落到我这个对话）
+    python3 desk.py daemon             # 后台常驻盯新轮次
 
 **你不是计件工。** 交完一轮继续在岗等下一轮：Mika 每步工具结果回来会开新的 rid，
-守望自动把它顶成下一轮。一个复杂任务本来就是多轮、多段、多回执。
+守望自动把它顶成同一对话的下一轮。一个复杂任务本来就是多轮、多段、多回执。
+**但你只服务你认领的那一个 Mika 对话** —— 别的对话由别的打工对话负责，互不串台。
 只有元宝这边显式写 work/STOP.json 才停；守望进程永不退出。
 
-`read` 记下认领凭证，`write` 核对它，换轮就拒 —— 防止把这句回给别的轮。
+`read` 里的 `system` 是 Mika 自己拼给模型的原文（identity + principles + 按工具组拼的段落），
+**那就是你要遵守的全部规矩**。这段脚本不解释它、不改写它、不另加一份。
 
 凭据从环境变量 YUANBAO_TOKEN 读，不写进任何文件、不进仓。
-所有「该怎么做」的规矩都在 work/next_round.json 自带的 system 字段里 ——
-那是 Mika 自己写给模型的，本脚本只负责搬文件，不解释、不追加规矩。
-
 下载（私有仓主路径，即时最新；公开仓备用，偶发慢、可能滞后）：
 
     curl -fsSL --max-time 25 -H "Authorization: Bearer $YUANBAO_TOKEN" \
@@ -31,6 +38,8 @@
       https://raw.githubusercontent.com/zjh1934/mika-yuanbao/main/tools/desk.py
 """
 import base64
+import contextlib
+import io
 import json
 import os
 import sys
@@ -40,18 +49,20 @@ import urllib.request
 
 REPO = "zjh1934/yuanbao-phone-relay"
 BRANCH = "relay"
-NEXT = "work/next_round.json"
-CUR = ".desk_current.json"          # 本地认领凭证：read 认领，write 核对
-ANSWERS = "work/answers"
-STREAM = "work/stream"
+THREADS = "threads"                 # threads/<tid>/next_round.json 等
+CLAIMS = "work/claims"              # work/claims/<tid>.json：谁先写谁拥有
+UNCLAIMED = "work/unclaimed.json"   # 守望列出所有「有活但没人认领」的对话
 LIVE = "work/live.md"
 STOP = "work/STOP.json"
 PUSH = "push"
+CUR = ".desk_current.json"          # 认领的「这一轮」
+WHO = ".desk_thread.json"           # 认领的「哪个对话」
+SELF = os.environ.get("YUANBAO_DESK_ID", "desk-" + str(os.getpid()) + "-" + str(int(time.time())))
 TOKEN = os.environ.get("YUANBAO_TOKEN", "").strip()
 API = "https://api.github.com/repos/%s/contents" % REPO
 
 
-def req(path, method="GET", body=None, etag=None):
+def req(path, method="GET", body=None):
     url = "%s/%s" % (API, path)
     if method == "GET":
         url += "?ref=%s&_=%d" % (BRANCH, int(time.time() * 1000))
@@ -61,14 +72,11 @@ def req(path, method="GET", body=None, etag=None):
         "User-Agent": "mika-desk",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    if etag:
-        headers["If-None-Match"] = etag
     if body is not None:
         headers["Content-Type"] = "application/json"
     r = urllib.request.Request(
         url, data=json.dumps(body).encode() if body is not None else None,
-        method=method, headers=headers,
-    )
+        method=method, headers=headers)
     try:
         with urllib.request.urlopen(r, timeout=45) as resp:
             raw = resp.read()
@@ -93,27 +101,52 @@ def text_of(path):
 
 
 def put_new(path, text, msg):
-    c, m, _ = req(path)
+    c, _, _ = req(path)
     if c == 200:
-        return False, "已经写过了，别重复交（%s）" % path
+        return False, "已经存在"
     body = {"message": msg, "content": base64.b64encode(text.encode()).decode(),
             "branch": BRANCH}
     c2, _, _ = req(path, "PUT", body)
     if c2 in (200, 201):
-        return True, "已送达"
+        return True, "已写入"
     if c2 in (409, 422):
-        return False, "并发写冲突，稍等一秒再交一次"
-    return False, "没送达，HTTP %s" % c2
+        cur = text_of(path)
+        if cur is not None:
+            return False, "已被别人先写"
+        c3, _, _ = req(path, "PUT", body)
+        if c3 in (200, 201):
+            return True, "已写入（重试）"
+    return False, "HTTP %s" % c2
 
 
-def load_round(fresh=True):
-    """fresh=True 读仓里的权威版本；fresh=False 读本地认领的那一份（不联网）。"""
-    if not fresh and os.path.exists(CUR):
-        try:
-            return json.load(open(CUR, encoding="utf-8"))
-        except Exception:
-            pass
-    t = text_of(NEXT)
+def put_seg(path, obj, tag):
+    payload = json.dumps(obj, ensure_ascii=False, indent=2)
+    for _ in range(3):
+        ok, msg = put_new(path, payload, "%s %s" % (tag, path.rsplit('/', 1)[-1]))
+        if ok:
+            return True, msg
+        cur = text_of(path)
+        if cur:
+            try:
+                if json.loads(cur) == obj:
+                    return True, "并发已落盘，内容一致"
+            except Exception:
+                pass
+        time.sleep(0.7)
+    return False, "三次没写成（%s）" % msg
+
+
+def my_thread():
+    if not os.path.exists(WHO):
+        return None
+    try:
+        return json.load(open(WHO, encoding="utf-8")).get("thread")
+    except Exception:
+        return None
+
+
+def claim_of(tid):
+    t = text_of("%s/%s.json" % (CLAIMS, tid))
     if not t:
         return None
     try:
@@ -122,30 +155,111 @@ def load_round(fresh=True):
         return None
 
 
-def claim(round_obj):
-    json.dump(round_obj, open(CUR, "w", encoding="utf-8"),
-              ensure_ascii=False, indent=2)
+def load_round(tid, fresh=True):
+    if not fresh and os.path.exists(CUR):
+        try:
+            return json.load(open(CUR, encoding="utf-8"))
+        except Exception:
+            pass
+    t = text_of("%s/%s/next_round.json" % (THREADS, tid))
+    if not t:
+        return None
+    try:
+        return json.loads(t)
+    except Exception:
+        return None
+
+
+def claim(r):
+    json.dump(r, open(CUR, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_threads():
+    t = text_of(UNCLAIMED)
+    try:
+        u = json.loads(t) if t else {}
+    except Exception:
+        u = {}
+    print("=== 所有 Mika 对话（thread）===\n")
+    c, listing = req(THREADS)
+    rows = [x["name"] for x in listing if isinstance(listing, list)
+            and x.get("type") == "dir"] if c == 200 else []
+    if not rows:
+        print("  （还没有任何对话）")
+    for tid in sorted(rows):
+        cl = claim_of(tid)
+        nxt = load_round(tid, fresh=True)
+        pending = (nxt or {}).get("pending_count", 0)
+        cur = "我认领的" if cl and cl.get("by") == SELF and my_thread() == tid else (
+            "别人认领了 (%s)" % (cl or {}).get("by", "?")[:12] if cl else "** 没人认领 **")
+        print("  %-28s %-22s 待办 %s  当前 rid %s" %
+              (tid[:28], cur, pending, (nxt or {}).get("rid", "无")[:12]))
+    print("\n  还空着的对话（守望列在 work/unclaimed.json）：%s" %
+          (", ".join(u.get("threads", [])) or "无"))
+    print("\n  认领：python3 desk.py claim [thread]")
+
+
+def cmd_claim(arg=None):
+    tid = arg
+    if not tid:
+        t = text_of(UNCLAIMED)
+        try:
+            free = (json.loads(t) if t else {}).get("threads", [])
+        except Exception:
+            free = []
+        if not free:
+            print("现在没有空着的对话。python3 desk.py threads 看全貌。")
+            return
+        tid = free[0]
+    c = claim_of(tid)
+    if c and c.get("by") != SELF:
+        print("✗ %s 已经被 %s 认领了。另选一个：python3 desk.py threads" % (tid, c.get("by", "?")[:16]))
+        return
+    ok, msg = put_new("%s/%s.json" % (CLAIMS, tid),
+                      json.dumps({"by": SELF, "thread": tid, "ts": int(time.time())},
+                                 ensure_ascii=False, indent=2),
+                      "desk claim " + tid[:20])
+    if not ok and (claim_of(tid) or {}).get("by") != SELF:
+        print("✗ 没抢到：%s" % msg)
+        return
+    json.dump({"thread": tid, "by": SELF, "ts": int(time.time())},
+              open(WHO, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("✓ 已认领对话 %s。从此你只服务它。" % tid)
+    print("  下一步：python3 desk.py read")
 
 
 def cmd_read():
-    r = load_round()
-    if not r or not r.get("rid"):
-        print("现在没有活。直接结束这一轮，不用等、不用找别的文件。")
+    tid = my_thread()
+    if not tid:
+        print("还没认领对话。先：python3 desk.py claim")
         return
-    claim(r)      # 认领：write 时会回来核对，防止期间换了轮次
+    c = claim_of(tid)
+    if not c or c.get("by") != SELF:
+        print("✗ %s 不是我认领的（认领者 %s）。别串台。" % (tid, (c or {}).get("by", "无")))
+        return
+    if text_of(STOP):
+        print("收到 STOP。停止领新活，这一轮对话结束。")
+        return
+    r = load_round(tid)
+    if not r or not r.get("rid"):
+        print("对话 %s 当前没有待办。**你还在岗**，守望会一直把新轮次顶上来。" % tid)
+        print("  不是结束，继续等：python3 desk.py loop 或 daemon。")
+        return
+    claim(r)
     print("=" * 60)
-    print("这一轮要回的请求 id：%s" % r["rid"])
-    print("同一件活的第 %s 轮 · 后面还排着 %s 条（工具结果回来会再开新轮）"
-          % (r.get("task_step", "?"), r.get("pending_count", 0)))
-    print("状态：在岗，交完继续等下一轮，不结束对话")
+    print("对话 %s · 这一轮 %s" % (tid[:28], r["rid"]))
+    print("同一件活的第 %s 轮 · 后面还排着 %s 条 · 状态：在岗，不结束" %
+          (r.get("task_step", "?"), r.get("pending_count", 0)))
     print("=" * 60)
-    print("\n【规矩全文 —— 照它来，别自己另加规矩】\n")
+    print("\n【Mika 自带的 system 原文 —— 你要遵守的全部规矩】\n")
     print(r.get("system", ""))
-    print("\n【这一轮你能用的工具】（%s 个）" % len(r.get("tools", [])))
+    print("\n【这一轮能用的工具】（%s 个）" % len(r.get("tools", [])))
     for t in r.get("tools", []):
         d = (t.get("description") or "").replace("\n", " ")[:110]
         print("  - %-28s %s" % (t.get("name", ""), d))
-    print("\n  要写某个工具的参数时：python3 desk.py schema <工具名>")
+    print("\n  查参数：python3 desk.py schema <工具名>")
     print("\n【用户这一句】\n%s" % r.get("user", ""))
     print("\n【最近的对话】")
     for m in r.get("messages", [])[-8:]:
@@ -161,8 +275,6 @@ def cmd_read():
             elif k == "image":
                 parts.append("[图片，已落盘，见下方]")
         print("  [%s] %s" % (m.get("role"), " | ".join(parts)))
-
-    # 屏幕截图在 messages 的 image part 里，不在 attachments。落盘给模型亲眼看。
     os.makedirs("frames", exist_ok=True)
     n = 0
     for mi, m in enumerate(r.get("messages", [])):
@@ -172,37 +284,56 @@ def cmd_read():
                 fn = "frames/round_%s_%s%s" % (r["rid"][:8], n, ext)
                 try:
                     open(fn, "wb").write(base64.b64decode(p["base64"]))
-                    print("\n  🖼 图片已落盘：%s  (%sx%s) —— 请打开亲眼看，再描述"
+                    print("\n  🖼 图片已落盘：%s (%sx%s) —— 打开亲眼看再描述"
                           % (os.path.abspath(fn), p.get("w", "?"), p.get("h", "?")))
                     n += 1
                 except Exception as e:
                     print("  图片落盘失败", e)
-
-    print("\n【交回执的格式】")
+    print("\n【回执的文件形状（纯格式，不是规矩）】")
     print(json.dumps(r.get("output_shape", {}), ensure_ascii=False, indent=2))
-    for ex in r.get("output_examples", []):
-        print("\n  例子（%s）：\n  %s" % (ex.get("when", ""), ex.get("json", "")))
-    print("\n【交差命令】")
-    print("  整条收尾： python3 desk.py write '<上面那种 JSON>'")
-    print("  内容长就分多段： python3 desk.py stream '第一段' → stream '第二段' → write 收尾")
-    print("  不确定格式： python3 desk.py check '<JSON>'（只校验不提交）")
-    print("\n这是同一件活的第 %s 轮。交完**继续在岗**，守望会自动把下一轮顶上来；"
-          % r.get("task_step", "?"))
-    print("只有元宝这边写 work/STOP.json 才停。想不出来就先不写，别拿模板凑一句。")
+    print("\n【交差】")
+    print("  整条收尾： python3 desk.py write '<JSON>'")
+    print("  内容长就分多段： stream '第一段' → stream '第二段' → write 收尾")
+    print("  不确定格式： check '<JSON>'（只校验不提交）")
+    print("\n交完**继续在岗**等下一轮，别退出对话。只有 work/STOP.json 能让你停。")
+
+
+def _claimed():
+    tid = my_thread()
+    if not tid:
+        print("先 claim 认领一个对话")
+        return None
+    c = claim_of(tid)
+    if not c or c.get("by") != SELF:
+        print("✗ %s 不是我认领的，别串台" % tid)
+        return None
+    if not os.path.exists(CUR):
+        print("先跑 read 认领这一轮")
+        return None
+    r = load_round(tid, fresh=False)
+    live = load_round(tid, fresh=True)
+    if not r or not r.get("rid"):
+        print("凭证坏了，重新 read")
+        return None
+    if not live or live.get("rid") != r.get("rid"):
+        print("✗ 期间换轮次了（我认领 %s，仓里现在 %s）。重新 read。"
+              % (r.get("rid", "")[:12], (live or {}).get("rid", "无")[:12]))
+        return None
+    return tid, r
 
 
 def cmd_schema(name):
-    r = load_round(fresh=False)
-    if not r or not r.get("rid"):
-        print("先 read 认领这一轮")
+    got = _claimed()
+    if not got:
         return
+    _, r = got
     for t in r.get("tools", []):
         if t.get("name") == name:
             print(json.dumps(t.get("schema") or t.get("parametersJsonSchema") or {},
                              ensure_ascii=False, indent=2))
             return
-    print("这一轮没有叫 %s 的工具。可用的：%s"
-          % (name, [t.get("name") for t in r.get("tools", [])]))
+    print("这一轮没有叫 %s 的工具。可用：%s" %
+          (name, [t.get("name") for t in r.get("tools", [])]))
 
 
 def cmd_write(payload, dry=False):
@@ -218,80 +349,49 @@ def cmd_write(payload, dry=False):
     if not isinstance(parts, list) or not parts:
         print("要有 parts，且不能为空")
         return
-    if not os.path.exists(CUR):
-        print("先跑 read 认领这一轮，再交")
+    got = _claimed()
+    if not got:
         return
-    r = load_round(fresh=False)          # 我认领的那一轮
-    live = load_round(fresh=True)        # 仓里现在的权威版本
-    if not r or not r.get("rid"):
-        print("凭证坏了，重新 read")
-        return
-    if not live or live.get("rid") != r.get("rid"):
-        print("✗ 期间换轮次了（我认领的是 %s，仓里现在是 %s）。"
-              "重新跑 read，别把这句回给别的轮。" %
-              (r.get("rid", "")[:12], (live or {}).get("rid", "无")[:12]))
-        return
+    tid, r = got
     names = {t.get("name") for t in r.get("tools", [])}
     for p in parts:
         if p.get("type") != "tool_call":
             continue
-        nm = p.get("name")
-        if nm not in names:
-            print("✗ 工具 %s 不在这一轮的字典里，拒绝交。可用：%s"
-                  % (nm, sorted(names)[:20]))
+        if p.get("name") not in names:
+            print("✗ 工具 %s 不在这一轮字典里，拒绝交。可用：%s" % (p.get("name"), sorted(names)[:20]))
             return
         a = p.get("arguments") or p.get("args") or "{}"
         try:
             json.loads(a) if isinstance(a, str) else None
         except Exception:
-            print("✗ %s 的 arguments 必须是合法 JSON 字符串" % nm)
+            print("✗ %s 的 arguments 必须是合法 JSON 字符串" % p.get("name"))
             return
     o["rid"] = r["rid"]
-    o["by"] = "yuanbao"
+    o["thread"] = tid
+    o["by"] = SELF
     o["stop_reason"] = o.get("stop_reason") or (
         "ToolUse" if any(p.get("type") == "tool_call" for p in parts) else "EndTurn")
     if dry:
-        print("✓ 格式与工具名都通过（未提交）：\n" +
-              json.dumps(o, ensure_ascii=False, indent=2))
+        print("✓ 格式与工具名都通过（未提交）：\n" + json.dumps(o, ensure_ascii=False, indent=2))
         return
-    # 这一轮若已经 stream 过几段，write 就作为 final 分片收尾，守望合并全部段再代发；
-    # 没分过段就走整条 answers 通道。两条路都只新建一次，幂等。
     if r.get("streamed"):
-        fn = "%s/%s/999.json" % (STREAM, r["rid"])
-        o["final"] = True
-        ok, msg = put_new(fn, json.dumps(o, ensure_ascii=False, indent=2),
-                          "answer final seg: " + r["rid"][:12])
+        seq = int(r.get("stream_seq", 0)) + 1
+        ok, msg = put_seg("%s/%s/stream/%s/%03d.json" % (THREADS, tid, r["rid"], seq),
+                          {**o, "final": True}, "answer final seg")
     else:
-        ok, msg = put_new("%s/%s.json" % (ANSWERS, r["rid"]),
+        ok, msg = put_new("%s/%s/answers/%s.json" % (THREADS, tid, r["rid"]),
                           json.dumps(o, ensure_ascii=False, indent=2),
-                          "answer from a fresh desk: " + r["rid"][:12])
+                          "answer %s %s" % (tid[:16], r["rid"][:12]))
     print(("✓ " if ok else "✗ ") + msg)
     if ok:
-        # 凭证留着防重复交；read 会拿到守望顶上来的下一轮再覆盖
-        print("已交这一轮。继续在岗，等下一轮 —— 别退出对话。")
-
-
-def _claimed():
-    """返回 (认领的轮次, 仓里权威轮次)；换轮返回 None 并打印原因。"""
-    if not os.path.exists(CUR):
-        print("先跑 read 认领这一轮")
-        return None
-    r = load_round(fresh=False)
-    live = load_round(fresh=True)
-    if not r or not r.get("rid"):
-        print("凭证坏了，重新 read")
-        return None
-    if not live or live.get("rid") != r.get("rid"):
-        print("✗ 期间换轮次了，重新 read，别把这段回给别的轮")
-        return None
-    return r
+        print("已交这一轮。继续在岗等下一轮 —— 别退出对话。")
 
 
 def cmd_stream(payload):
-    """复杂任务分多段：写一段就上屏一段，不收尾、不退出。"""
-    r = _claimed()
-    if not r:
+    got = _claimed()
+    if not got:
         return
+    tid, r = got
     if not payload.strip():
         print("空的，不写")
         return
@@ -311,73 +411,65 @@ def cmd_stream(payload):
             print("✗ 工具 %s 不在这一轮字典里" % p.get("name"))
             return
     seq = int(r.get("stream_seq", 0)) + 1
-    fn = "%s/%s/%03d.json" % (STREAM, r["rid"], seq)
-    ok, msg = put_new(fn, json.dumps({"parts": parts, "seq": "%03d" % seq,
-                                      "final": False}, ensure_ascii=False, indent=2),
-                      "stream seg %s: %s" % (r["rid"][:12], seq))
+    ok, msg = put_seg("%s/%s/stream/%s/%03d.json" % (THREADS, tid, r["rid"], seq),
+                      {"parts": parts, "seq": "%03d" % seq, "final": False},
+                      "stream seg " + r["rid"][:12])
     print(("✓ " if ok else "✗ ") + "第 %d 段 %s" % (seq, msg))
     if ok:
         r["streamed"] = True
         r["stream_seq"] = seq
         claim(r)
-        print("还在岗：继续 stream 下一段，或 write 收尾。别退出对话。")
+        print("还在岗：继续 stream 下一段，或 write 收尾。")
+
+
+def cmd_say(text):
+    tid = my_thread() or ""
+    ok, msg = put_new("%s/%d-desk.json" % (PUSH, int(time.time())),
+                      json.dumps({"by": SELF, "t": int(time.time()), "kind": "answer",
+                                  "thread": tid, "text": text}, ensure_ascii=False),
+                      "say from desk")
+    print(("✓ " if ok else "✗ ") + msg)
 
 
 def cmd_loop(minutes=55):
-    """常驻在岗：一直盯着新轮次，直到 work/STOP.json 才停。
-
-    它不替你想（想是你的事），只负责把每一轮持续摆到你面前、写进 desk_live.md，
-    并让定时唤醒后的你立刻接得上。宿主单次调用有时间上限，到点会提示续上，不是收工。
-    """
+    tid = my_thread()
+    if not tid:
+        print("先 claim")
+        return
     end = time.time() + minutes * 60
     seen = None
-    print("进入在岗循环，%d 分钟内不退出；只有 work/STOP.json 能让我停。" % minutes)
+    print("对话 %s 在岗循环，%d 分钟内不退出；只有 work/STOP.json 能让我停。" % (tid[:20], minutes))
     while time.time() < end:
-        if text_of(STOP) is not None:
-            print("收到 STOP，停止领新活（守望仍在跑）。这一轮对话结束。")
+        if text_of(STOP):
+            print("收到 STOP，停止领新活（守望仍在跑）。")
             return
-        live = load_round(fresh=True)
+        live = load_round(tid, fresh=True)
         rid = (live or {}).get("rid")
         if rid and rid != seen:
             seen = rid
-            # 把这一轮完整摆出来，写到本地文件，定时唤醒后 read 也能接上
-            import io
-            import contextlib
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 cmd_read()
             open("desk_live.md", "w", encoding="utf-8").write(buf.getvalue())
-            print("\n===== 新轮次 %s（同一件活第 %s 轮）=====" %
-                  (rid[:12], (live or {}).get("task_step", "?")))
-            print("完整内容已写 desk_live.md；跑 python3 desk.py read 看它，然后 write / stream。")
-        elif not rid:
-            if seen != "__idle__":
-                seen = "__idle__"
-                print("当前没待办，仍在岗等待（不是结束）。")
-        # 在岗面板也落一份本地，便于醒来一眼看状态
+            print("\n===== 新轮次 %s（第 %s 轮）=====" % (rid[:12], (live or {}).get("task_step", "?")))
+            print("完整内容已写 desk_live.md；python3 desk.py read → write / stream")
+        elif not rid and seen != "__idle__":
+            seen = "__idle__"
+            print("当前没待办，仍在岗等待（不是结束）。")
         lv = text_of(LIVE)
         if lv:
             open("desk_live_status.md", "w", encoding="utf-8").write(lv)
         time.sleep(4)
-    print("到宿主单次时长上限了。续上：python3 desk.py daemon（或再跑一次 loop）。这不是收工。")
+    print("到宿主单次时长上限。续上：python3 desk.py daemon。这不是收工。")
 
 
 def cmd_daemon():
-    """后台常驻：不占着对话，输出进 desk_loop.log。"""
     import subprocess
     log = open("desk_loop.log", "a", encoding="utf-8")
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "loop"],
                          stdout=log, stderr=log, env=dict(os.environ))
     print("✓ 后台在岗 PID %d，日志 desk_loop.log" % p.pid)
     print("只有元宝这边写 work/STOP.json 才停；守望进程永不退出。")
-
-
-def cmd_say(text):
-    fn = "%s/%d-desk.json" % (PUSH, int(time.time()))
-    ok, msg = put_new(fn, json.dumps({"by": "yuanbao", "t": int(time.time()),
-                                     "kind": "answer", "text": text}, ensure_ascii=False),
-                      "say from desk")
-    print(("✓ " if ok else "✗ ") + msg)
 
 
 def main():
@@ -388,7 +480,11 @@ def main():
         print(__doc__)
         return 0
     cmd, rest = sys.argv[1], sys.argv[2:]
-    if cmd == "read":
+    if cmd == "threads":
+        cmd_threads()
+    elif cmd == "claim":
+        cmd_claim(rest[0] if rest else None)
+    elif cmd == "read":
         cmd_read()
     elif cmd == "schema" and rest:
         cmd_schema(rest[0])
