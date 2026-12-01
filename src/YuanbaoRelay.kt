@@ -866,19 +866,28 @@ private fun putNewFile(token: String, path: String, content: String) {
         put("content", encoded)
         put("branch", BRANCH)
     }.toString()
-    repeat(3) { attempt ->
-        val r = call(token, path, "PUT", body)
-        if (r.code in 200..299) return
-        if (r.code == 409 || r.code == 422) return   // 已存在 = 幂等跳过
-        if (attempt == 2) YuanbaoDiag.note("轮次只新建没成：${r.code} $path")
-        Thread.sleep(300L * (attempt + 1))
+    YuanbaoRepoWriteGate.run {
+        repeat(5) { attempt ->
+            val r = call(token, path, "PUT", body)
+            if (r.code in 200..299) return@run
+            if (r.code == 409 || r.code == 422) {
+                // 409 不一定是「文件已存在」，更多是同分支别人刚写过、ref 过期。
+                // GET 一次确认：真存在才幂等跳过；不存在就退避重试，绝不静默吞掉。
+                val g = call(token, path, "GET")
+                if (g.code == 200) return@run
+                Thread.sleep(300L * (attempt + 1))
+                return@repeat
+            }
+            if (attempt == 4) YuanbaoDiag.note("轮次只新建 5 次没成：${r.code} $path")
+            Thread.sleep(300L * (attempt + 1))
+        }
     }
 }
 
-private fun putFile(token: String, path: String, content: String) {
+private fun putFile(token: String, path: String, content: String) = YuanbaoRepoWriteGate.run {
         val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         var sha: String? = existingSha(token, path)
-        repeat(2) { attempt ->
+        repeat(3) { attempt ->
             val body = buildJsonObject {
                 put("message", "yuanbao: $path")
                 put("content", encoded)
@@ -888,10 +897,10 @@ private fun putFile(token: String, path: String, content: String) {
             val r = call(token, path, "PUT", body)
             val code = r.code
             val text = r.body
-            if (code in 200..299) return
-            if ((code == 422 || code == 409) && attempt == 0) {
-                // 文件已存在或 sha 过期：重取一次再写
+            if (code in 200..299) return@run
+            if (code == 422 || code == 409) {
                 sha = existingSha(token, path) ?: sha
+                Thread.sleep(300L * (attempt + 1))
                 return@repeat
             }
             throw mapError(code, text, path)

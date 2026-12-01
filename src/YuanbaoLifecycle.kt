@@ -46,6 +46,9 @@ object YuanbaoLifecycle {
     @Volatile private var lastOpenTid: String? = null
     /** 卡在手机里真的生成了才记；首启还没填 token 的那次空跑不算，后面会重试。 */
     private val cardOk = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 窗口凭证/元信息写成功就不再重复 PUT：onOpened 会被 setCurrent 反复调用，
+     *  每次都 GET+PUT 白烧 PAT。删掉窗口时移除，允许重建。 */
+    private val winOk = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /**
      * 删掉当前窗口后 Mika 会自己 newConversation() 补一个空窗口。
      * 那个窗口不该弹入职卡、也不该在仓里生成一个空 tid —— 否则「删一个、冒一个」，
@@ -116,26 +119,29 @@ object YuanbaoLifecycle {
                 //    时匿名读它、核对卡上短码；贴了旧卡会立刻说清，不再对着一个
                 //    已删编号空等 80 秒。只新建、幂等、不含任何凭据。
                 val code = tid.take(8)
-                val win = JSONObject()
-                    .put("tid", tid)
-                    .put("code", code)
-                    .put("ts", System.currentTimeMillis() / 1000)
-                    .put("by", "mika-app")
-                    .toString()
-                putIfAbsent(token, "threads/$tid/window.json", win, 3)
+                if (!winOk.contains(tid)) {
+                    val win = JSONObject()
+                        .put("tid", tid)
+                        .put("code", code)
+                        .put("ts", System.currentTimeMillis() / 1000)
+                        .put("by", "mika-app")
+                        .toString()
+                    putIfAbsent(token, "threads/$tid/window.json", win, 3)
+                    val meta = JSONObject()
+                        .put("tid", tid)
+                        .put("code", code)
+                        .put("ts", System.currentTimeMillis() / 1000)
+                        .put("how", "python3 desk.py join $tid $code")
+                        .toString()
+                    putIfAbsent(token, "work/invites/$tid.json", meta, 3)
+                    winOk.add(tid)
+                }
                 if (!cardOk.contains(tid)) {
                     // ② 先给个名字，侧栏不显示幽灵
                     titleWindow(tid)
                     // ③ 本地气泡：含 tid、短码 + 凭据，只显示在这台手机的这个窗口里
                     YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
                 }
-                val meta = JSONObject()
-                    .put("tid", tid)
-                    .put("code", code)
-                    .put("ts", System.currentTimeMillis() / 1000)
-                    .put("how", "python3 desk.py join $tid $code")
-                    .toString()
-                putIfAbsent(token, "work/invites/$tid.json", meta, 3)
                 cardOk.add(tid)
                 YuanbaoDiag.note("窗口已开，凭证+入职卡就位：$tid / $code")
             }.onFailure { YuanbaoDiag.note("窗口凭证没写成：${it.javaClass.simpleName}") }
@@ -146,6 +152,7 @@ object YuanbaoLifecycle {
     fun onDeleted(tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
         // 删完当前窗口，Mika 会立刻补一个空窗口；抑制它弹卡，避免「删一个冒一个」
+        winOk.remove(tid)
         suppressOpenUntil = System.currentTimeMillis() + 1_500L
         emitCleanup("正在删除对话并清理仓库记录…", busy = true)
         worker.execute {
@@ -230,7 +237,7 @@ object YuanbaoLifecycle {
         repeat(tries) { attempt ->
             val (code, _) = call(token, path, "GET")
             if (code == 200) return                         // 已存在，幂等
-            val (c2, _) = call(token, path, "PUT", envelope(path, content, null))
+            val (c2, _) = YuanbaoRepoWriteGate.run { call(token, path, "PUT", envelope(path, content, null)) }
             if (c2 in 200..299) return
             if (c2 == 409 || c2 == 422) {
                 // 同一 branch 连续写会撞 409，不代表文件已存在；退一下再试
@@ -245,7 +252,7 @@ object YuanbaoLifecycle {
     private fun put(token: String, path: String, content: String, tries: Int) {
         repeat(tries) { attempt ->
             val sha = shaOf(token, path)
-            val (code, _) = call(token, path, "PUT", envelope(path, content, sha))
+            val (code, _) = YuanbaoRepoWriteGate.run { call(token, path, "PUT", envelope(path, content, sha)) }
             if (code in 200..299) return
             if (attempt == tries - 1) YuanbaoDiag.note("快照写仓 $tries 次没成：$path ($code)")
             Thread.sleep(400L * (attempt + 1))

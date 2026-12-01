@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把「元宝版」焊进 Mika 上游源码：复制 5 个新 Kotlin 文件 + 5 处精确文本替换。
+"""把「元宝版」焊进 Mika 上游源码：复制 src/ 下全部 Kotlin + 精确文本替换。
 
 上游源码 clone 到 upstream/，本脚本现贴现用；同步上游时只需核对锚点。
 锚点缺失即报错退出。
@@ -23,32 +23,15 @@ def patch(rel, old, new):
     p.write_text(s.replace(old, new, 1), encoding="utf-8")
     print(f"  [ok]   {rel}")
 
-# 1) 新文件：内置中转模型 + token 加密存储 + 首启一次拦截 + 主模型注入
-dst = APP / "settings/YuanbaoRelay.kt"
-dst.parent.mkdir(parents=True, exist_ok=True)
-shutil.copy(ROOT / "src/YuanbaoRelay.kt", dst)
-print(f"  [ok]   {dst.relative_to(UP)} ({dst.stat().st_size} bytes)")
-
-# 1b) 新文件：元宝主动插话（仓里写一句 → 直接进当前对话，不等前台刷新）
-dst2 = APP / "settings/YuanbaoPush.kt"
-shutil.copy(ROOT / "src/YuanbaoPush.kt", dst2)
-print(f"  [ok]   {dst2.relative_to(UP)} ({dst2.stat().st_size} bytes)")
-
-# 1c) 新文件：门铃（ntfy 长连，写仓即叮）+ 开发者日志（每 3 分钟追加上传 devlog/）
-for name in ("YuanbaoBell.kt", "YuanbaoDevLog.kt"):
-    d = APP / "settings" / name
-    shutil.copy(ROOT / "src" / name, d)
+# 1) 新文件：src/ 下所有 Kotlin 一次全复制。
+#    之前写死 5 个文件名，新增 YuanbaoRepoWriteGate.kt 没被带进包，编译会挂。
+#    改成遍历，以后加文件不用再改这里。
+settings_dir = APP / "settings"
+settings_dir.mkdir(parents=True, exist_ok=True)
+for src in sorted((ROOT / "src").glob("*.kt")):
+    d = settings_dir / src.name
+    shutil.copy(src, d)
     print(f"  [ok]   {d.relative_to(UP)} ({d.stat().st_size} bytes)")
-
-# 1d) 新文件：对话生命周期（删对话 → 仓里全清；存活快照 → 三端对齐）
-dl = APP / "settings/YuanbaoLifecycle.kt"
-shutil.copy(ROOT / "src/YuanbaoLifecycle.kt", dl)
-print(f"  [ok]   {dl.relative_to(UP)} ({dl.stat().st_size} bytes)")
-
-# 1e) 新文件：入职卡正文（由 gen_invite.py 从 invite_card.md 生成，三端同源）
-ic = APP / "settings/InviteCard.kt"
-shutil.copy(ROOT / "src/InviteCard.kt", ic)
-print(f"  [ok]   {ic.relative_to(UP)} ({ic.stat().st_size} bytes)")
 
 # 2) ProviderStore 启动后注入内置主模型 → 「还没有能用的模型」红字消失
 patch(
