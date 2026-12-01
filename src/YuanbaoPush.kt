@@ -63,7 +63,14 @@ object YuanbaoPush {
                             val name = list.getJSONObject(i).optString("name")
                             if (!name.endsWith(".json") || name in seen) continue
                             val meta = JSONObject(fetch(token, "push/$name"))
-                            val encoded = meta.optString("content")
+                            var encoded = meta.optString("content")
+                            if (encoded.isEmpty()) {
+                                // 带多张图时会超过 1MB，GitHub 不给 content，走 download_url
+                                val dl = meta.optString("download_url")
+                                if (dl.isNotEmpty()) encoded = Base64.encodeToString(
+                                    fetchBytes(token, dl), Base64.NO_WRAP
+                                )
+                            }
                             if (encoded.isEmpty()) continue
                             val payload = JSONObject(
                                 String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
@@ -159,7 +166,21 @@ object YuanbaoPush {
         .replace(Regex("[\\x00-\\x1f/\\\\\\[\\]()]"), "_")
         .take(60).ifBlank { "附件" }
 
-    private fun fetch(token: String, path: String): String {
+    private fun fetch(token: String, path: String): String =
+        String(connection(token, path).inputStream.use { it.readBytes() }, Charsets.UTF_8)
+
+    private fun fetchBytes(token: String, rawUrl: String): ByteArray =
+        URL(rawUrl).openConnection().let { c ->
+            c as HttpURLConnection
+            c.requestMethod = "GET"
+            c.setRequestProperty("Authorization", "Bearer $token")
+            c.setRequestProperty("User-Agent", "mika-yuanbao-push")
+            c.connectTimeout = 12_000
+            c.readTimeout = 30_000
+            c.inputStream.use { it.readBytes() }
+        }
+
+    private fun connection(token: String, path: String): HttpURLConnection {
         val url = URL("https://api.github.com/repos/$REPO/contents/$path?ref=$BRANCH")
         val c = url.openConnection() as HttpURLConnection
         c.requestMethod = "GET"
@@ -168,6 +189,6 @@ object YuanbaoPush {
         c.setRequestProperty("User-Agent", "mika-yuanbao-push")
         c.connectTimeout = 12_000
         c.readTimeout = 25_000
-        return c.inputStream.bufferedReader().use { it.readText() }
+        return c
     }
 }
