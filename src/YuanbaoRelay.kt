@@ -369,20 +369,22 @@ class YuanbaoRelayModel : ChatModel {
         "You judge what the user's CURRENT message asks" in system -> "intent_gate"
         "Make a display plan for the user" in system -> "task_stages"
         "你在一个个人助手给出最终回答之后" in system -> "verifier"
-        "You judge whether an assistant's final reply delivered" in system -> "verifier"
+        "You judge whether an assistant's final reply delivered" in system -> "outcome_judge"
         system.trimStart().startsWith("You are Mika") -> null
         "personal assistant on their phone" in system -> null
+        ", talking with the user" in system -> null
         tools.isEmpty() && !system.trimStart().startsWith("You are") -> "side_other"
         else -> null
     }
 
     /** 各旁支能解析的最小回执。写进仓、也直接还原给 AgentLoop。 */
     private fun sideReply(id: String, kind: String, messages: List<Message>): String {
+        // 核查、判分、记忆、通知这些旁支：回 {} 让 Mika 走它自己的默认做法，
+        // 跟它测试脚本给 verifier 回空串的效果一致，不会硬判成「通过/失败」。
         val text = when (kind) {
             "conversation_title" -> shortTitle(messages)
             "intent_gate" -> "ACT"
             "task_stages" -> "[]"
-            "verifier" -> "PASS"
             else -> "{}"
         }
         return buildJsonObject {
@@ -563,7 +565,14 @@ class YuanbaoRelayModel : ChatModel {
     /** 截图转 JPEG 并等比缩放，画面照样看得清，仓里那份 JSON 不至于大到写不动。解码失败就原样发。 */
     private fun shrinkImage(b64: String, originalMime: String): Pair<String, String> = runCatching {
         val bytes = Base64.decode(b64, Base64.DEFAULT)
-        val src = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        // 先只读尺寸、算出 inSampleSize 再解码：4000×8000 的照片不会整张铺进内存
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (longest > 0 && longest / sample > MAX_IMAGE_EDGE * 2) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val src = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             ?: return@runCatching Pair(b64, originalMime)
         val scale = minOf(1f, MAX_IMAGE_EDGE.toFloat() / maxOf(src.width, src.height))
         val out = if (scale < 1f) Bitmap.createScaledBitmap(
