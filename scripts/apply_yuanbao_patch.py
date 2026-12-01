@@ -34,6 +34,12 @@ dst2 = APP / "settings/YuanbaoPush.kt"
 shutil.copy(ROOT / "src/YuanbaoPush.kt", dst2)
 print(f"  [ok]   {dst2.relative_to(UP)} ({dst2.stat().st_size} bytes)")
 
+# 1c) 新文件：门铃（ntfy 长连，写仓即叮）+ 开发者日志（每 3 分钟追加上传 devlog/）
+for name in ("YuanbaoBell.kt", "YuanbaoDevLog.kt"):
+    d = APP / "settings" / name
+    shutil.copy(ROOT / "src" / name, d)
+    print(f"  [ok]   {d.relative_to(UP)} ({d.stat().st_size} bytes)")
+
 # 2) ProviderStore 启动后注入内置主模型 → 「还没有能用的模型」红字消失
 patch(
     "app/src/main/java/com/wangzan101/mika/settings/ProviderStore.kt",

@@ -116,7 +116,11 @@ object YuanbaoRuntime {
 object YuanbaoDiag {
     @Volatile var last: String = "还没有发起过请求"
         private set
-    fun note(s: String) { last = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())}  $s" }
+    fun note(s: String) {
+        last = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())}  $s"
+        // 同一句也进开发者日志缓冲：每 3 分钟追加上传到中转仓 devlog/，方便排查
+        YuanbaoDevLog.note("I", "relay", s)
+    }
 }
 
 /** 那把 token 只落本机：AES/GCM + AndroidKeyStore，卸载即失效。 */
@@ -407,6 +411,9 @@ class YuanbaoRelayModel : ChatModel {
         withContext(Dispatchers.IO) {
             val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
             val request = buildRequest(id, system, messages, tools)
+            // 每轮真实工具字典写进日志：前台只有 4 个 desk 工具，后台才有 phone_*，
+            // 之前把后台工具名下发给前台全回 unsupported，有这行一眼就能看出来
+            YuanbaoDiag.note("本轮工具字典 [${tools.joinToString { it.name }}]")
             YuanbaoDiag.note("请求 $id 写入中（messages=${messages.size}, tools=${tools.size}）")
 
             putFile(token, "model/inbox/$id.json", request)
@@ -430,6 +437,7 @@ class YuanbaoRelayModel : ChatModel {
                 if (r.code < 0 || r.code == 304 || r.code == 404) continue
                 if (r.code == 401) throw ModelError.Auth()
                 if (r.code == 403 || r.code == 429) {
+                    YuanbaoDiag.note("限流 ${r.code}，退避 ${r.waitMs}ms，剩余 ${r.remaining}")
                     delay(r.waitMs.coerceIn(1_000L, 300_000L))
                     continue
                 }
@@ -437,6 +445,12 @@ class YuanbaoRelayModel : ChatModel {
                 val raw = decodeContent(r.body) ?: continue
                 val reply = parseReply(raw)
                 YuanbaoDiag.note("请求 $id 收到回执（parts=${reply.parts.size}）")
+                reply.parts.filterIsInstance<Part.ToolCall>().forEach {
+                    YuanbaoDiag.note("下发工具 ${it.name} ${it.argsJson.take(160)}")
+                }
+                messages.flatMap { it.parts }.filterIsInstance<Part.ToolResult>().lastOrNull()?.let {
+                    YuanbaoDiag.note("上一步工具结果 ${it.content.take(200)}")
+                }
                 return@withContext reply
             }
             // 4xx 不会被 RetryPolicy 判为瞬时故障，这里交出后任务停在原处，不再重复发请求。
