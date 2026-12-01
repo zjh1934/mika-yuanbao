@@ -103,7 +103,7 @@ jobs:
           set -e
           APK=$(find upstream/app/build/outputs/apk -name '*.apk' | head -1)
           test -n "$APK" || { echo "::error::no apk produced"; exit 1; }
-          FRIENDLY="Mika-yuanbao-${{ inputs.release_tag || github.ref_name }}.apk"
+          FRIENDLY="Mika-yuanbao-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}.apk"
           cp "$APK" "$(dirname "$APK")/$FRIENDLY"
           APK="$(dirname "$APK")/$FRIENDLY"
           sha256sum "$APK" > "$APK.sha256"
@@ -123,8 +123,8 @@ jobs:
         if: ${{ inputs.make_release == true || startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: Mika 元宝版 ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          name: Mika 元宝版 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
           body: |
             固定包名 `com.wangzan101.mika` 与固定签名，新版直接覆盖安装。
             装好后填一次中转仓 token，即可在 Mika 聊天框里使用。
