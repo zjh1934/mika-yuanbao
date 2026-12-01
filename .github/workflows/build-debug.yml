@@ -72,8 +72,12 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ hashFiles('upstream/**/*.gradle*', 'upstream/gradle-wrapper.properties') }}
-          restore-keys: gradle-
+          # key 只取不被 patch 的文件：pin_build.py 每轮会改 app/build.gradle.kts，
+          # 若把它算进 hash 会导致每轮 cache miss、重新下载全部依赖。
+          key: gradle-${{ hashFiles('upstream/build.gradle.kts', 'upstream/gradle/libs.versions.toml', 'upstream/gradle/wrapper/gradle-wrapper.properties') }}-v1
+          restore-keys: |
+            gradle-${{ hashFiles('upstream/build.gradle.kts', 'upstream/gradle/libs.versions.toml', 'upstream/gradle/wrapper/gradle-wrapper.properties') }}-
+            gradle-
 
       - name: Build debug APK
         working-directory: upstream
