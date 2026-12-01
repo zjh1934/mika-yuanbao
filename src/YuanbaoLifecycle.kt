@@ -100,7 +100,7 @@ object YuanbaoLifecycle {
      * newConversation / setCurrent 都是同步调用，这里只往 worker 丢任务立刻返回。
      */
     fun onOpened(tid: String, force: Boolean = false) {
-        if (tid.isBlank() || tid == "_legacy" || cardOk.contains(tid)) return
+        if (tid.isBlank() || tid == "_legacy") return
         lastOpenTid = tid
         // 删除后自动补位：只给标题，不弹卡、不在仓里留空 tid
         if (!force && System.currentTimeMillis() < suppressOpenUntil) {
@@ -112,20 +112,33 @@ object YuanbaoLifecycle {
             runCatching {
                 val ctx = YuanbaoRuntime.context()
                 val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
-                // ① 先给个名字，侧栏不显示幽灵
-                titleWindow(tid)
-                // ② 本地气泡：含 tid + 凭据，只显示在这台手机的这个窗口里
-                YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
-                // ② 仓里只留元信息，无任何凭据
+                // ① 窗口凭证：仓里这份就是「卡 ↔ 窗口」的匹配点。打工对话 join
+                //    时匿名读它、核对卡上短码；贴了旧卡会立刻说清，不再对着一个
+                //    已删编号空等 80 秒。只新建、幂等、不含任何凭据。
+                val code = tid.take(8)
+                val win = JSONObject()
+                    .put("tid", tid)
+                    .put("code", code)
+                    .put("ts", System.currentTimeMillis() / 1000)
+                    .put("by", "mika-app")
+                    .toString()
+                putIfAbsent(token, "threads/$tid/window.json", win, 3)
+                if (!cardOk.contains(tid)) {
+                    // ② 先给个名字，侧栏不显示幽灵
+                    titleWindow(tid)
+                    // ③ 本地气泡：含 tid、短码 + 凭据，只显示在这台手机的这个窗口里
+                    YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
+                }
                 val meta = JSONObject()
                     .put("tid", tid)
+                    .put("code", code)
                     .put("ts", System.currentTimeMillis() / 1000)
-                    .put("how", "python3 desk.py join $tid")
+                    .put("how", "python3 desk.py join $tid $code")
                     .toString()
                 putIfAbsent(token, "work/invites/$tid.json", meta, 3)
                 cardOk.add(tid)
-                YuanbaoDiag.note("窗口已开，入职卡就位：$tid")
-            }.onFailure { YuanbaoDiag.note("窗口卡没写成：${it.javaClass.simpleName}") }
+                YuanbaoDiag.note("窗口已开，凭证+入职卡就位：$tid / $code")
+            }.onFailure { YuanbaoDiag.note("窗口凭证没写成：${it.javaClass.simpleName}") }
         }
     }
 

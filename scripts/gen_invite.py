@@ -33,13 +33,11 @@ if bad:
     sys.exit(1)
 
 MUST = [
-    '__TID__', '__TOKEN__', 'desk.py init', 'desk.py join', 'desk.py read',
-    'desk.py write', 'rid', 'parts', 'stop_reason', 'tool_call', 'tools', 'system',
-    'py_compile', 'head -40', '一批接一批',
-    '同一个 tid', '来来回回', '不用换卡', '另开一个窗口',
-    'raw.githubusercontent.com', '.yuanbao_auth',
-    'desk.py wait', 'read 出来的那一份', '重新贴一遍',
-    '每一轮都是要在手机上干活的', '按序来', '不存在',
+    '__TID__', '__TOKEN__', '__CODE__', 'desk.py init', 'desk.py join', 'desk.py read',
+    'desk.py write', 'parts', 'stop_reason', 'tool_call', 'tools', 'system',
+    'py_compile', 'head -40', 'raw.githubusercontent.com', '.yuanbao_auth',
+    'desk.py wait', 'desk.py schema', 'frames/', '短码', '核对',
+    '每一句都是要办事的', '一次一个', '按来的顺序',
 ]
 miss = [w for w in MUST if w not in TPL]
 if miss:
@@ -67,7 +65,9 @@ object InviteCard {
         val encoded = if (token.startsWith("ghp_"))
             "b64:" + Base64.encodeToString(token.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         else token
-        return TEMPLATE.replace("__TID__", tid).replace("__TOKEN__", encoded)
+        return TEMPLATE.replace("__TID__", tid)
+            .replace("__CODE__", tid.take(8))
+            .replace("__TOKEN__", encoded)
     }
 }
 ''' % kt_body
@@ -82,7 +82,7 @@ md = ('# 新对话入职提示词（v0.10 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
-      + TPL.replace('__TID__', '<TID>').replace('__TOKEN__', '<TOKEN>')
+      + TPL.replace('__TID__', '<TID>').replace('__CODE__', '<CODE>').replace('__TOKEN__', '<TOKEN>')
       + '\n```\n\n'
       '## 读写分离\n\n'
       '- 读 `desk.py`、读每一轮、读已删名单：全部走 `raw.githubusercontent.com` 匿名直取，'
