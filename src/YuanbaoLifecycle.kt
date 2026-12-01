@@ -115,27 +115,23 @@ object YuanbaoLifecycle {
             runCatching {
                 val ctx = YuanbaoRuntime.context()
                 val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
+                // dispatch_task 返回的 task_id 也会经过 setCurrent(Open)，旧版把它当
+                // 新窗口写了 window.json + 入职卡，仓里就多一个 rounds=404 的幽灵 thread。
+                // 这里只对确实存在于对话列表里的 id 开窗；真窗口万一被漏判，
+                // 每轮请求还会调 ensureWindow() 补写凭证，不会失联。
+                val real = runCatching {
+                    val store = ConversationStore.shared(ctx)
+                    store.list(includeArchived = true).any { it.id == tid } || store.exists(tid)
+                }.getOrDefault(true)
+                if (!real) {
+                    YuanbaoDiag.note("跳过非窗口 id（多半是 task_id）：$tid")
+                    return@runCatching
+                }
                 // ① 窗口凭证：仓里这份就是「卡 ↔ 窗口」的匹配点。打工对话 join
                 //    时匿名读它、核对卡上短码；贴了旧卡会立刻说清，不再对着一个
                 //    已删编号空等 80 秒。只新建、幂等、不含任何凭据。
                 val code = tid.take(8)
-                if (!winOk.contains(tid)) {
-                    val win = JSONObject()
-                        .put("tid", tid)
-                        .put("code", code)
-                        .put("ts", System.currentTimeMillis() / 1000)
-                        .put("by", "mika-app")
-                        .toString()
-                    putIfAbsent(token, "threads/$tid/window.json", win, 3)
-                    val meta = JSONObject()
-                        .put("tid", tid)
-                        .put("code", code)
-                        .put("ts", System.currentTimeMillis() / 1000)
-                        .put("how", "python3 desk.py join $tid $code")
-                        .toString()
-                    putIfAbsent(token, "work/invites/$tid.json", meta, 3)
-                    winOk.add(tid)
-                }
+                writeWindowFiles(token, tid)
                 if (!cardOk.contains(tid)) {
                     // ② 先给个名字，侧栏不显示幽灵
                     titleWindow(tid)
@@ -145,6 +141,42 @@ object YuanbaoLifecycle {
                 cardOk.add(tid)
                 YuanbaoDiag.note("窗口已开，凭证+入职卡就位：$tid / $code")
             }.onFailure { YuanbaoDiag.note("窗口凭证没写成：${it.javaClass.simpleName}") }
+        }
+    }
+
+    /** 只写窗口凭证与元信息，不弹卡。开窗钩子和每轮请求都会调，幂等。 */
+    private fun writeWindowFiles(token: String, tid: String) {
+        if (tid.isBlank() || tid == "_legacy" || winOk.contains(tid)) return
+        val code = tid.take(8)
+        val win = JSONObject()
+            .put("tid", tid)
+            .put("code", code)
+            .put("ts", System.currentTimeMillis() / 1000)
+            .put("by", "mika-app")
+            .toString()
+        putIfAbsent(token, "threads/$tid/window.json", win, 3)
+        val meta = JSONObject()
+            .put("tid", tid)
+            .put("code", code)
+            .put("ts", System.currentTimeMillis() / 1000)
+            .put("how", "python3 desk.py join $tid $code")
+            .toString()
+        putIfAbsent(token, "work/invites/$tid.json", meta, 3)
+        winOk.add(tid)
+    }
+
+    /**
+     * 真有请求进来 = 这确实是个对话窗口。补写凭证，不弹卡。
+     * 用于开窗钩子把 id 判成幽灵时的兜底；也是仓里 window.json 的最后保证。
+     */
+    fun ensureWindow(tid: String) {
+        if (tid.isBlank() || tid == "_legacy" || winOk.contains(tid)) return
+        worker.execute {
+            runCatching {
+                val token = YuanbaoTokenStore(YuanbaoRuntime.context()).token()
+                    ?: return@runCatching
+                writeWindowFiles(token, tid)
+            }.onFailure { YuanbaoDiag.note("补写窗口凭证没成：${it.javaClass.simpleName}") }
         }
     }
 
