@@ -10,8 +10,12 @@
 // 高频点击由 Mika 现成的 do_steps(<=20 步)/do_each 批量执行器承担，执行期间不调本类；
 // 旁支问询（判意图/核查/标题/交代/阶段/评分）由确定性代码固定应答，不是第二个模型。
 //
-// ⚠️ 原型边界：Message / Part / ToolSpec 的序列化形状本轮 git show 未取到（路径待核），
-//    下方 Wire 类型是「待对齐」占位。变成可 apply 补丁前必须读准真实签名。
+// 真实签名已核对（core/model/Messages.kt、ModelError.kt，HEAD 834f331）：
+//   Part.ToolCall(id, name, argsJson, opaque?) / Part.Text(text)
+//   ToolSpec(name, description, parametersJsonSchema)
+//   ModelReply(parts, stopReason, usage: Usage?)
+//   ModelError.Network(cause: Throwable? = null)  ← 不接 String
+// 本地 git 对象曾损坏（premature end of pack file），改用 GitHub Contents API 取回原文。
 
 package com.mika.yuanbao
 
@@ -112,7 +116,7 @@ class YuanbaoChatModel(
         messages: List<Message>,
         tools: List<ToolSpec>,
     ): ModelReply {
-        if (bus.halted()) throw ModelError.Network("E7 STOP / physical kill switch")
+        if (bus.halted()) throw ModelError.Network(IllegalStateException("E7 STOP / physical kill switch"))
 
         // 旁支不占元宝：确定性固定应答，Mika 拿不到结果会照常退回默认做法。
         if (!YuanbaoSideCalls.isMain(system)) return YuanbaoSideCalls.fixedReply(system)
@@ -134,19 +138,19 @@ class YuanbaoChatModel(
             sig = "", // TODO HMAC，密钥只存设备加密容器，与 GitHub token 分开
         )
 
-        if (!bus.submit(req)) throw ModelError.Network("relay submit failed (E3/E4/E11)")
+        if (!bus.submit(req)) throw ModelError.Network(IllegalStateException("E3/E4/E11 relay submit failed"))
 
         // suspend 天然允许长时间挂起：元宝不是常驻服务，靠唤醒节拍回仓。
         val reply = bus.awaitReply(req.id, replyTimeoutMs)
-            ?: throw ModelError.Network("E13 yuanbao reply timeout; task stalls, no blind retry")
+            ?: throw ModelError.Network(IllegalStateException("E13 yuanbao reply timeout; no blind retry"))
 
         // 幂等：id 必须匹配；过期/验签失败一律拒收，不重试（重试可能重复副作用）。
-        if (reply.id != req.id) throw ModelError.Network("E12 reply id mismatch")
+        if (reply.id != req.id) throw ModelError.Network(IllegalStateException("E12 reply id mismatch"))
 
         val parts = reply.parts.map {
             when (it) {
                 is WirePart.Text -> Part.Text(it.text)
-                is WirePart.ToolCall -> Part.ToolCall(it.callId, it.name, it.arguments)
+                is WirePart.ToolCall -> Part.ToolCall(id = it.callId, name = it.name, argsJson = it.arguments)
             }
         }
         return ModelReply(

@@ -53,6 +53,10 @@ Mika 不是空的：它有 `AgentLoop`、`SystemPrompt.assemble()`、`ToolRegist
 
 令牌按你说的放在 Workspace 的 `.secrets/` 里，你我与软件共用一份；但它**不进本仓任何一次 commit**。运行时从设备加密配置注入，CI 侧走 Actions Secrets。实测免费私有仓不带 Secret Scanning（422），所以没有自动兜底：令牌进 commit 就永久留在 git 历史里，只能靠 `.gitignore` 和这条纪律。
 
+## 今晚就能在 Mika 里对话（过渡接线）
+
+`docs/今晚就能在Mika里跟元宝说话.md` + `bridge/yuanbao_bridge.py`：借 Mika 现成的「自定义本机模型」入口，把请求交到中转仓，**不填任何厂商 API Key**，API Key 栏填的就是那把 GitHub token。适用于已装好的基线包，不用重装。`docs/元宝侧怎么回仓.md` 是我被唤醒后的执行说明。
+
 ## 固定标识：以后更新不用卸载重装
 
 | 项 | 值 |
