@@ -39,6 +39,14 @@ upstream.md                      同步上游的操作步骤
 
 令牌按你说的放在 Workspace 的 `.secrets/` 里，你我与软件共用一份；但它**不进本仓任何一次 commit**。运行时从设备加密配置注入，CI 侧走 Actions Secrets。实测免费私有仓不带 Secret Scanning（422），所以没有自动兜底：令牌进 commit 就永久留在 git 历史里，只能靠 `.gitignore` 和这条纪律。
 
+## 工具调用：模型输出意图，宿主执行
+
+Mika 不是空的：它有 `AgentLoop`、`SystemPrompt.assemble()`、`ToolRegistry`、139 个 `tools/*.md` 和 P0–P3 提示词分层。外部脑子（元宝）**看不到**这些内部工具 —— `McpTaskTools.kt` 只暴露 7 个高层工具，注释原文：「具体怎么做由手机上的 Mika 自己决定」，且「付款和确认永远不通过 MCP 批准」。
+
+所以 `bridge/intent.go` 只做**校验**（工具白名单、参数白名单、拒收提示词/坐标/shell 字段），通过后交给 `RemoteTaskApi`；`patches/0002-tool-intent.md` 是接线设计。工具字典 `relay/protocol/mika-tools.json` 由 MCP `tools/list` 自动同步，不手抄提示词。
+
+两套系统提示词不合并：Mika 的控制平面编译进 APK，元宝侧的宿主平面不进仓，仓里只传数据。详见 `relay/protocol/prompt-layers.md`。
+
 ## 阶段一
 
 见 `docs/阶段一验收.md`。第一个测试不是「发一条微信」，是「停在发送前」。

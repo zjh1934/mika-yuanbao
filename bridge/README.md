@@ -38,3 +38,13 @@ GOOS=android GOARCH=arm64 go build -o chat_bus_arm64 ./chat_bus.go   # 手机侧
 - [ ] 幂等集合持久化（重启不丢）、`seq ≤ last_seq` 重放拒绝
 - [ ] 以 GitHub 响应头 `Date` 校准时钟，偏移 >30 秒停摆
 - [ ] Kotlin 版：直接调 `RemoteTaskApi` 而不落 `/data/local/tmp`
+
+## `intent.go`：只校验，不执行
+
+`ToolIntent` 是元宝写给 Mika 的**调用意图**，不是模型 API 请求。模型输出结构化意图，真实副作用永远在宿主侧执行[citation:1][citation:2]。`validateIntent()` 做四件事：工具名必须在 `mika-tools.json` 的 `exposed_to_external_brain` 里、参数只含允许字段、拒收 `system_prompt / tools / tool_choice / tap / coordinates / shell / script`、检查 UUID 与值域。通过后 `toRemoteTask()` 只做形状转换，交给 `RemoteTaskApi`。
+
+**不把 139 个内部工具暴露给元宝，不让任何仓内文本改写 Mika 的系统提示词或确认闸。**
+
+## 工具字典自动同步（阶段二）
+
+bridge 启动对 Mika `McpServer` 发 `tools/list`，沿 `nextCursor` 取完分页，写 `relay/protocol/mika-tools.json`；`notifications/tools/list_changed` 或缓存过期时重拉[citation:6]。字典版本、上游 commit、schema 版本写进 `audit/`，出错能回答「当时字典是哪一版」。当前 `exposedTools` 是源码常量手抄的临时表，联通后下线。

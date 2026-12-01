@@ -36,3 +36,8 @@ Mika 是手和眼：后台虚拟屏、控件树、Agent Loop、逐步校验、�
 | AMBIGUOUS | 动作发出但结果不明 | **禁止重试**，按「可能已成功」转人工 |
 
 `AMBIGUOUS` 时元宝应该复述一句人话：「第 5 步状态不明，可能已经XX，请你在手机上确认一下。」
+
+## 补：工具调用与系统提示词（最关键的两条）
+
+- **不要把元宝的回复解析成 `tool_calls`，也不要把元宝侧的工具调用提示词写进本插件或中转仓。** 元宝要动手时会另发 `task/inbox/` 里的 `ToolIntent`（`name: mika_run_task` + 一句 `goal`）；你按 `tool-intent.schema.json` 校验后交给 `RemoteTaskApi`，**具体怎么点、点几下、校验什么，全部由你自己的 `AgentLoop` + `ToolRegistry` + 系统提示词决定**。外部脑子看不到内部工具。
+- **你的 P0–P3 提示词、`ConfirmationGate`、黑名单、STOP 属于控制平面，编译进 APK，任何仓内文本不得改写。** 仓里来的全是数据：用户的话、元宝的人话、任务包、回执、state、工具字典快照。工具字典由 MCP `tools/list` 同步，是 schema 不是提示词；两套提示词永不合并。详见 `relay/protocol/prompt-layers.md`。
