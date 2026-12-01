@@ -29,6 +29,11 @@ dst.parent.mkdir(parents=True, exist_ok=True)
 shutil.copy(ROOT / "src/YuanbaoRelay.kt", dst)
 print(f"  [ok]   {dst.relative_to(UP)} ({dst.stat().st_size} bytes)")
 
+# 1b) 新文件：元宝主动插话（仓里写一句 → 直接进当前对话，不等前台刷新）
+dst2 = APP / "settings/YuanbaoPush.kt"
+shutil.copy(ROOT / "src/YuanbaoPush.kt", dst2)
+print(f"  [ok]   {dst2.relative_to(UP)} ({dst2.stat().st_size} bytes)")
+
 # 2) ProviderStore 启动后注入内置主模型 → 「还没有能用的模型」红字消失
 patch(
     "app/src/main/java/com/wangzan101/mika/settings/ProviderStore.kt",
@@ -59,6 +64,7 @@ patch(
     "import com.wangzan101.mika.settings.ProviderStore\n",
     """import com.wangzan101.mika.settings.ProviderStore
 import com.wangzan101.mika.settings.YuanbaoRuntime
+import com.wangzan101.mika.settings.YuanbaoPush
 import com.wangzan101.mika.settings.YuanbaoTokenScreen
 import com.wangzan101.mika.settings.YuanbaoTokenStore
 """,
@@ -69,6 +75,7 @@ patch(
         setContent {
 """,
     """        YuanbaoRuntime.init(this)
+        YuanbaoPush.start(this) // 元宝随时插话，不等用户打字
         val store = ProviderStore.get(this)
         val needToken = !YuanbaoTokenStore(this).ready()
         setContent {
