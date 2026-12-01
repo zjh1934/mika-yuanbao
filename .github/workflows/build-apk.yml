@@ -1,0 +1,86 @@
+name: Build Mika (Yuanbao edition)
+
+# 私有仓 Actions 分钟有限，别每次 push 都出包：手动触发 + tag 触发。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Mika 上游 commit / tag'
+        required: false
+        default: 'HEAD'
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Mika upstream (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: wangzan101/Mika
+          ref: ${{ inputs.ref || github.ref_name }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Apply patches / copy plugin & bridge
+        run: |
+          set -e
+          cp -r plugins/com.mika.yuanbao-chat upstream/plugins/
+          cp -r bridge upstream/companions/yuanbao-chat-bus/
+          # 0001-chat-entry 待核签名后改为可 apply 的 .patch
+          echo "patched at $(date -u +%FT%TZ)" > upstream/.yuanbao-build
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('upstream/**/*.gradle*', 'upstream/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "::error::先在仓库 Secrets 里配 KEYSTORE_BASE64"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > upstream/app/release.jks
+          chmod 600 upstream/app/release.jks
+
+      - name: Build release APK
+        working-directory: upstream
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Verify signature
+        run: |
+          APK=$(ls upstream/app/build/outputs/apk/release/*.apk | head -1)
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mika-yuanbao-apk
+          path: upstream/app/build/outputs/apk/release/*.apk
+          retention-days: 14
+
+# Secrets 需配置：KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
+# 绝不把 keystore 或任何令牌写进仓库；签错一次以后就无法覆盖安装，本地自己留一份 keystore。

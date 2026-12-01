@@ -1,0 +1,15 @@
+.secrets/
+.env
+.env.*
+*_token*
+*.pat
+*.jks
+*.keystore
+*.pem
+*.key
+release.jks
+upstream/          # CI 里临时拉的上游，不进本仓
+build/
+.gradle/
+.DS_Store
+*.log
