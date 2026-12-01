@@ -38,6 +38,17 @@ Mika 是手和眼：后台虚拟屏、控件树、Agent Loop、逐步校验、�
 
 `AMBIGUOUS` 时元宝应该复述一句人话：「第 5 步状态不明，可能已经XX，请你在手机上确认一下。」
 
+## 补：唯一脑子（勘误，覆盖前面「任务包」的说法）
+
+**元宝坐进你的 `ChatModel` 槽位**，不是通过 `task/inbox` 另发任务包。`YuanbaoChatModel.complete(system, messages, tools)` 把请求写 `model/inbox/`，挂起等 `model/outbox/` 的 `ModelCallReply`，还原成 `ModelReply` 交还 Agent Loop。**聊天与干活是同一次调用**。
+
+- 不填 API Key、不部署本地看图模型；`Capabilities(vision=true)`，截图按需上传给元宝云端看。
+- 一次回复优先给 `do_steps`（≤20 步）/ `do_each` 一批动作，你本地 `BatchRunner` 逐步校验，执行期间不再调 `complete()`；需要判断才停在批边界回仓。
+- 旁支问询（判意图 / 核查 / 标题 / 交代 / 阶段 / 评分）由 `YuanbaoSideCalls` 用**确定性固定应答**处理，不进仓、不是第二个模型。
+- `system` / `tools` 按 hash 版本化作为请求上下文进仓，供元宝阅读作答；**不得用于改写**你的 `ConfirmationGate` / 黑名单 / STOP。
+
+详见 `patches/YuanbaoChatModel.kt`、`relay/protocol/model-call.schema.json`、`docs/感知循环.md`。`task/` 双通道降为兼容保留/兜底。
+
 ## 补：工具调用与系统提示词（最关键的两条）
 
 - **不要把元宝的回复解析成 `tool_calls`，也不要把元宝侧的工具调用提示词写进本插件或中转仓。** 元宝要动手时会另发 `task/inbox/` 里的 `ToolIntent`（`name: mika_run_task` + 一句 `goal`）；你按 `tool-intent.schema.json` 校验后交给 `RemoteTaskApi`，**具体怎么点、点几下、校验什么，全部由你自己的 `AgentLoop` + `ToolRegistry` + 系统提示词决定**。外部脑子看不到内部工具。
