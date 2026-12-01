@@ -58,6 +58,8 @@ THREADS = "threads"                 # threads/<tid>/next_round.json 等
 CLAIMS = "work/claims"              # work/claims/<tid>.json：谁先写谁拥有
 UNCLAIMED = "work/unclaimed.json"   # 只看，不抢
 INVITES = "work/invites"            # 每个 Mika 对话一份入职卡（APP/守望生成，带 tid）
+CONVOS = "work/conversations.json"  # APP 写的本地存活对话快照
+TOMBSTONES = "work/tombstones"      # 删除对话的即时信号
 LIVE = "work/live.md"
 STOP = "work/STOP.json"
 PUSH = "push"
@@ -162,6 +164,30 @@ def put_seg(path, obj, tag):
     return False, "三次没写成（%s）" % msg
 
 
+def is_gone(tid):
+    """三端对齐：这个 Mika 对话是不是已经被用户在手机上删掉了。"""
+    t = text_of(CONVOS)
+    if t:
+        try:
+            d = json.loads(t)
+            if isinstance(d, dict) and d.get("by") == "mika-app":
+                alive = d.get("alive")
+                if isinstance(alive, list) and alive and tid not in {str(x) for x in alive}:
+                    return True
+        except Exception:
+            pass
+    return bool(text_of("%s/%s.json" % (TOMBSTONES, tid)))
+
+
+def forget_local():
+    for f in (WHO, CUR):
+        try:
+            if os.path.exists(f):
+                os.remove(f)
+        except Exception:
+            pass
+
+
 def my_thread():
     if not os.path.exists(WHO):
         return None
@@ -233,6 +259,10 @@ def cmd_join(arg=None):
         print("也可以：python3 desk.py invites 看当前待绑定的对话。")
         return
     tid = re.sub(r'[^A-Za-z0-9_.-]', '_', tid)[:64]
+    if is_gone(tid):
+        print("✗ 这个 Mika 对话已被你删掉，仓里关于它的东西都清干净了。")
+        print("  去 Mika 新起一个对话，复制它里面那条新的入职卡，再 join 新的 tid。")
+        return
     c = claim_of(tid)
     if c and c.get("by") != SELF:
         print("✗ 对话 %s 已由 %s 服务，我不抢。" % (tid[:20], c.get("by", "?")[:20]))
@@ -263,7 +293,7 @@ def cmd_claim(arg=None):
 
 
 def cmd_invites():
-    c, listing = req(INVITES)
+    c, listing, _ = req(INVITES)
     rows = [x["name"] for x in listing if isinstance(listing, list)
             and x["name"].endswith(".json")] if c == 200 else []
     print("=== 待绑定的 Mika 对话（在 Mika 里复制入职卡拿 tid）===")
@@ -282,7 +312,12 @@ def cmd_invites():
 def cmd_read():
     tid = my_thread()
     if not tid:
-        print("还没认领对话。先：python3 desk.py claim")
+        print("还没认领对话。先：python3 desk.py join <tid>")
+        return
+    if is_gone(tid):
+        print("这个 Mika 对话已被你删掉，仓里关于它的东西都清干净了。别再守着它。")
+        print("本地认领已释放。去 Mika 新起的对话里复制新的入职卡，python3 desk.py join <新 tid>。")
+        forget_local()
         return
     c = claim_of(tid)
     if not c or c.get("by") != SELF:

@@ -493,6 +493,9 @@ class YuanbaoRelayModel : StreamingChatModel {
     ): ModelReply =
         withContext(Dispatchers.IO) {
             val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
+            // 三端对齐：把本地还活着的 Mika 对话写进仓，守望据此 GC 已删的对话。
+            // 内容没变就零请求；失败也不影响这一轮干活。
+            runCatching { YuanbaoLifecycle.sync() }
             // 这个 Mika 对话第一次发请求时，把它的专属入职卡推回同一个对话。
             // 新元宝对话拿卡里的 tid 直接 join，不用列清单、不用抢、不会被别的实例改回去。
             ensureInvite(token, currentThread())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把「元宝版」焊进 Mika 上游源码：复制 1 个新 Kotlin 文件 + 4 处精确文本替换。
+"""把「元宝版」焊进 Mika 上游源码：复制 5 个新 Kotlin 文件 + 5 处精确文本替换。
 
 上游源码 clone 到 upstream/，本脚本现贴现用；同步上游时只需核对锚点。
 锚点缺失即报错退出。
@@ -39,6 +39,11 @@ for name in ("YuanbaoBell.kt", "YuanbaoDevLog.kt"):
     d = APP / "settings" / name
     shutil.copy(ROOT / "src" / name, d)
     print(f"  [ok]   {d.relative_to(UP)} ({d.stat().st_size} bytes)")
+
+# 1d) 新文件：对话生命周期（删对话 → 仓里全清；存活快照 → 三端对齐）
+dl = APP / "settings/YuanbaoLifecycle.kt"
+shutil.copy(ROOT / "src/YuanbaoLifecycle.kt", dl)
+print(f"  [ok]   {dl.relative_to(UP)} ({dl.stat().st_size} bytes)")
 
 # 2) ProviderStore 启动后注入内置主模型 → 「还没有能用的模型」红字消失
 patch(
@@ -90,6 +95,16 @@ patch(
                 return@setContent
             }
 """,
+)
+
+# 5) 删除对话的那一刻就告诉仓：用全限定名，不改上游 import；onDeleted 内部全异步，不挡 @Synchronized
+patch(
+    "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
+    """fun delete(conversationId: String) {
+        bumpArchiveVersion(conversationId)""",
+    """fun delete(conversationId: String) {
+        com.wangzan101.mika.settings.YuanbaoLifecycle.onDeleted(conversationId)
+        bumpArchiveVersion(conversationId)""",
 )
 
 print("yuanbao patch applied OK")
