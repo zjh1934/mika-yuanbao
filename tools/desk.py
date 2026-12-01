@@ -57,7 +57,25 @@ STOP = "work/STOP.json"
 PUSH = "push"
 CUR = ".desk_current.json"          # 认领的「这一轮」
 WHO = ".desk_thread.json"           # 认领的「哪个对话」
-SELF = os.environ.get("YUANBAO_DESK_ID", "desk-" + str(os.getpid()) + "-" + str(int(time.time())))
+IDFILE = ".desk_id"                 # 这个打工对话的稳定身份（同目录多条命令共用一个）
+
+
+def self_id():
+    e = os.environ.get("YUANBAO_DESK_ID")
+    if e:
+        return e
+    if os.path.exists(IDFILE):
+        try:
+            return json.load(open(IDFILE, encoding="utf-8"))["id"]
+        except Exception:
+            pass
+    import uuid
+    v = "desk-" + uuid.uuid4().hex[:12]
+    json.dump({"id": v}, open(IDFILE, "w", encoding="utf-8"))
+    return v
+
+
+SELF = self_id()
 TOKEN = os.environ.get("YUANBAO_TOKEN", "").strip()
 API = "https://api.github.com/repos/%s/contents" % REPO
 
@@ -177,27 +195,24 @@ def claim(r):
 # ---------------------------------------------------------------- 命令
 
 def cmd_threads():
-    t = text_of(UNCLAIMED)
-    try:
-        u = json.loads(t) if t else {}
-    except Exception:
-        u = {}
     print("=== 所有 Mika 对话（thread）===\n")
-    c, listing = req(THREADS)
+    c, listing, _ = req(THREADS)
     rows = [x["name"] for x in listing if isinstance(listing, list)
             and x.get("type") == "dir"] if c == 200 else []
     if not rows:
         print("  （还没有任何对话）")
+    free = []
     for tid in sorted(rows):
         cl = claim_of(tid)
         nxt = load_round(tid, fresh=True)
         pending = (nxt or {}).get("pending_count", 0)
         cur = "我认领的" if cl and cl.get("by") == SELF and my_thread() == tid else (
             "别人认领了 (%s)" % (cl or {}).get("by", "?")[:12] if cl else "** 没人认领 **")
+        if not cl:
+            free.append(tid)
         print("  %-28s %-22s 待办 %s  当前 rid %s" %
               (tid[:28], cur, pending, (nxt or {}).get("rid", "无")[:12]))
-    print("\n  还空着的对话（守望列在 work/unclaimed.json）：%s" %
-          (", ".join(u.get("threads", [])) or "无"))
+    print("\n  还空着的对话：%s" % (", ".join(free) or "无"))
     print("\n  认领：python3 desk.py claim [thread]")
 
 
