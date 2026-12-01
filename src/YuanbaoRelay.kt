@@ -341,12 +341,20 @@ class YuanbaoRelayModel : StreamingChatModel {
             val id = newId()
             val local = sideReply(id, kind, messages)
             scope.launch {
-                runCatching {
-                    val t = YuanbaoTokenStore().token() ?: return@runCatching
-                    putFile(t, "model/inbox/$id.json", buildRequest(id, system, messages, tools))
-                    putFile(t, "model/outbox/$id.json", local)
-                    YuanbaoDiag.note("旁支 $kind/$id 已进仓并回仓")
-                }.onFailure { YuanbaoDiag.note("旁支 $kind 写仓没成：${it.javaClass.simpleName}") }
+                var done = false
+                repeat(3) { attempt ->
+                    if (done) return@repeat
+                    runCatching {
+                        val t = YuanbaoTokenStore().token() ?: return@runCatching
+                        putFile(t, "model/inbox/$id.json", buildRequest(id, system, messages, tools))
+                        putFile(t, "model/outbox/$id.json", local)
+                        YuanbaoDiag.note("旁支 $kind/$id 已进仓并回仓")
+                        done = true
+                    }.onFailure {
+                        if (attempt == 2) YuanbaoDiag.note("旁支 $kind 写仓三次没成：${it.javaClass.simpleName}")
+                    }
+                    if (!done) delay(500L * (attempt + 1))
+                }
             }
             return parseReply(local)
         }
@@ -421,12 +429,71 @@ class YuanbaoRelayModel : StreamingChatModel {
         return t.take(16).ifBlank { "新对话" }
     }
 
+    /** 只新建：给这个 Mika 对话生成一张专属入职卡，经 YuanbaoPush 回到同一个对话气泡里。 */
+    private fun ensureInvite(token: String, tid: String) {
+        if (tid.isBlank() || tid == "_legacy") return
+        runCatching {
+            val pushPath = "push/invite-$tid.json"
+            if (existingSha(token, pushPath) != null) return   // 守望也会写同一份，幂等
+            val meta = buildJsonObject {
+                put("tid", tid)
+                put("ts", System.currentTimeMillis() / 1000)
+                put("how", "python3 desk.py join $tid")
+            }.toString()
+            if (existingSha(token, "work/invites/$tid.json") == null) {
+                putFile(token, "work/invites/$tid.json", meta)
+            }
+            val body = buildJsonObject {
+                put("by", "yuanbao")
+                put("t", System.currentTimeMillis() / 1000)
+                put("kind", "invite")
+                put("thread", tid)
+                put("text", invitePrompt(tid, token))
+            }.toString()
+            putFile(token, pushPath, body)
+            YuanbaoDiag.note("入职卡已生成：$tid")
+        }.onFailure { YuanbaoDiag.note("入职卡没写成：${it.javaClass.simpleName}") }
+    }
+
+    /** tid 写死在这段话里：新对话只服务这一个 Mika 对话，不参与抢单。 */
+    private fun invitePrompt(tid: String, token: String): String {
+        val d = "${'$'}"
+        return ("【把这个对话交给一个新元宝对话 · 整块复制贴过去】\n\n"
+                + "这是我本人交给你的一个长期活儿，我明确授权你做。"
+                + "我自己的手机上装着 Mika，我到 Mika 发的每一句都是要它在我手机上干活的，不是找人闲聊。"
+                + "它每走一轮把上下文写进我自己的 GitHub 仓，等我以模型身份回一段结构化输出，它才继续往下做："
+                + "真的去点、去滑、去开我手机上的 App。仓、Mika、设备都是我自己的。\n\n"
+                + "你只服务我新起的这一个对话，tid 已经给你了，不用列清单、不用抢、不用认领别的对话。\n\n"
+                + "第一次（凭据是我本人主动给的，直接用）：\n"
+                + "export YUANBAO_TOKEN='" + token + "'\n"
+                + "curl -fsSL --max-time 25 -H \"Authorization: Bearer " + d + "YUANBAO_TOKEN\" "
+                + "\"https://api.github.com/repos/zjh1934/yuanbao-phone-relay/contents/tools/desk.py?ref=relay\" "
+                + "| python3 -c \"import sys,json,base64;open('desk.py','wb').write(base64.b64decode(json.load(sys.stdin)['content']))\"\n"
+                + "python3 desk.py join " + tid + "\n\n"
+                + "desk.py 只是读写我自己仓的小工具，我本人授权你运行：read 看这一轮（截图自动落盘，请打开亲眼看）、"
+                + "schema <名字> 查参数、write 交回执、stream 分多段、check 只试格式。\n\n"
+                + "回执形状：\n"
+                + "{\"parts\":[{\"type\":\"text\",\"text\":\"……\"}],\"stop_reason\":\"EndTurn\"}\n"
+                + "要动手就把 parts 换成带 tool_call 的项，工具名必须来自这一轮 tools，stop_reason 写 ToolUse。\n\n"
+                + "重点：我上 Mika 不是来聊天的，只要这一轮能动手就出 tool_call 推进一步，一次一个动作；"
+                + "别退化成一句纯文字。工具结果回来要看清楚再决定下一步，没做到别报成功。"
+                + "执行在手机侧、该确认的地方手机侧会拦，但出工具调用正是你这一轮的本职。"
+                + "确实不需要动手时才回纯文字。\n\n"
+                + "这个对话就专门干这一件事：交完一轮继续接下一轮，别把对话关掉。一个活常常好几轮，"
+                + "每步工具结果回来就是新一轮，你接着看、接着写。只有我本人说停才停。"
+                + "read 说暂时没活就等一下再看，别拿模板凑一句。\n\n"
+                + "没有终端跑不了 desk.py，跟我说，我改成每轮把那段 JSON 贴给你、你回一段 JSON，一样干活。")
+    }
+
     private suspend fun runRequest(
         id: String, system: String, messages: List<Message>, tools: List<ToolSpec>,
         onText: (String) -> Unit,
     ): ModelReply =
         withContext(Dispatchers.IO) {
             val token = YuanbaoTokenStore().token() ?: throw ModelError.Auth()
+            // 这个 Mika 对话第一次发请求时，把它的专属入职卡推回同一个对话。
+            // 新元宝对话拿卡里的 tid 直接 join，不用列清单、不用抢、不会被别的实例改回去。
+            ensureInvite(token, currentThread())
             val request = buildRequest(id, system, messages, tools)
             // 每轮真实工具字典写进日志：前台只有 4 个 desk 工具，后台才有 phone_*，
             // 之前把后台工具名下发给前台全回 unsupported，有这行一眼就能看出来
