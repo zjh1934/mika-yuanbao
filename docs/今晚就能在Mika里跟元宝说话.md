@@ -1,5 +1,8 @@
 # 今晚就能在 Mika 里跟元宝说话（过渡接线）
 
+> ⛔ **已过时，别用这份。** v0.2.0 起改动全部编译进 APK：装包 → 只填一次 token → 直接在聊天框说话。
+> 不需要 Termux、不需要自定义服务商、不需要 `yuanbao_bridge.py`。本文只留作排查历史记录。
+
 你截图那句红字，源码里是 `app/src/main/res/values-zh/strings_status.xml` 的 `banner_no_model`；显示条件是 `ProviderStore.configFor(ModelRole.Main) == null`，也就是「没配主模型」。`ModelGroup.usableFor(Main, capsOf)` 还要求 `capabilities.toolCalls=true`。
 
 **要让红字消失、又不填任何厂商 API Key**，最快是借 Mika 本来就有的一条合法入口：「自定义服务商 → 本机/局域网地址 → Key 可不填 → 手填模型名 → 不测试直接保存」。官方文档明写本机 `http://` 地址不加提示。我们把那个「本机模型」做成一座极薄的桥：**请求不发给任何模型厂商，而是写进中转仓，等元宝回仓再交还 Mika**。
