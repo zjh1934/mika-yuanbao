@@ -100,7 +100,7 @@ watch_tpl = ROOT.parent / 'relay_daemon/invite_card.md'
 watch_tpl.write_text(TPL, encoding='utf-8')
 print('  [ok] relay_daemon/invite_card.md')
 
-md = ('# 新对话入职提示词（v0.20.0 · 三端同源）\n\n'
+md = ('# 新对话入职提示词（v0.21.0 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
@@ -133,6 +133,10 @@ md = ('# 新对话入职提示词（v0.20.0 · 三端同源）\n\n'
       '- 超 ttl 未回执的轮次写 `work/stale/<rid>.json` 墓碑，不再静默消失\n'
       '- 回执 PUT 失败落本地 `.yuanbao_outbox_q`，`wait` 每心跳冲账\n'
       '- APP 408 前先写 `model/abort/<rid>.json` 留痕，避免双端各自放弃后被重说重复执行\n'
+      '- 用户在手机上手动停掉任务：APP 在 `run.cancel()` 之前写 `work/stop/<tid>.json`'
+      ' + `model/abort/<rid>.json`（reason=user_cancelled）；`desk.py` 读到就跳过停止前挂起的轮次，'
+      '不交回执、不报完成，并在 `read` 里讲清「任务已被用户手动停掉，停在原处」。'
+      '弹卡只在用户真正新建窗口时发生，停止/补位/task_id 不再插卡、不改兜底 tid\n'
       '- 门铃 10 秒、Push 列目录带 `If-None-Match`（304 不计 core）、DevLog 5 分钟合并写\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
