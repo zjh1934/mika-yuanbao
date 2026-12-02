@@ -18,7 +18,7 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * 开发者日志：本机按行追加，每 3 分钟把新增行上传到中转仓 devlog/ 专用区。
+ * 开发者日志：本机按行追加，每 5 分钟把新增行合并上传到中转仓 devlog/ 专用区。
  *
  * 追加，不覆盖：远端已有内容读回来 + 新行拼在后面，带 sha 写；409 重取重放。
  * 按天一个文件、随机设备号，不写 token、不写聊天正文、不写截图。
@@ -28,7 +28,9 @@ object YuanbaoDevLog {
     private const val REPO = "zjh1934/yuanbao-phone-relay"
     private const val BRANCH = "relay"
     private const val FILE = "yuanbao-devlog.jsonl"
-    private const val INTERVAL_MS = 180_000L
+    // 本来就是按行缓冲、一次上传合并写；没有新行时连 GET 都不发。
+    // 拉到 5 分钟，进一步压低常态写请求，撞写内容 500 次/h 的次级限流。
+    private const val INTERVAL_MS = 300_000L
 
     @Volatile private var started = false
     private val lock = Any()
@@ -62,7 +64,7 @@ object YuanbaoDevLog {
         }
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            note("I", "start", "devlog 启动，每 3 分钟追加上传")
+            note("I", "start", "devlog 启动，每 5 分钟合并上传")
             while (isActive) {
                 try {
                     upload(app)
