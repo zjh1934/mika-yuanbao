@@ -80,15 +80,6 @@ object YuanbaoLifecycle {
         }
     }
 
-    /** 真窗口：已经 Open 到它，或它已落进对话列表；task_id 两者都不成立。 */
-    private fun isRealWindow(ctx: android.content.Context, tid: String): Boolean =
-        runCatching {
-            val store = ConversationStore.shared(ctx)
-            val listed = store.list(includeArchived = true).any { it.id == tid }
-            val current = store.currentChat()
-            listed || (current is CurrentChat.Open && current.id == tid)
-        }.getOrDefault(false)
-
     /** 给自动补位 / 刚新建的窗口一个默认标题，侧栏不再是一个没名字的幽灵。 */
     private fun titleWindow(tid: String) {
         runCatching {
@@ -103,24 +94,20 @@ object YuanbaoLifecycle {
     /**
      * 用户「新建一个对话窗口」的那一刻调用：newConversation() 生成 id 时、
      * 或 setCurrent(Open) 切到某个窗口时。覆盖加号、右上角、侧栏、定时、分支等所有入口。
-     *
-     * 卡直接生成在手机本地那个窗口里（YuanbaoPush.showInvite），**不写任何仓文件**：
-     * 卡里带凭据，中转仓是公开的，明文凭据绝不能进仓。
-     * 仓里只留一份不含凭据的窗口元信息，供守望 GC 与审计。
-     *
      * 窗口里来来回回发多少句、办多少件事，都只发这一张卡。
-     * newConversation / setCurrent 都是同步调用，这里只往 worker 丢任务立刻返回。
-     */
-    /**
-     * fromNew：id 来自 newConversation()。但 dispatch_task 内部也会调它，
-     *          所以 fromNew **不能**单独证明这是窗口（11:45 那次 task_id 被
-     *          当成窗口写了 window.json + invites + 弹卡，仓里多一个
-     *          rounds=404 的幽灵 thread）。
-     * fromRequest：这个窗口真的发起了 complete()，一定是真窗口，穿透一切判据。
      *
-     * 真窗口判据：currentChat 已经 Open 到它，或它已落进对话列表。新建窗口
-     * 那一刻是 Fresh、还没落盘，所以给 1.2 秒复查；真窗口的 UI 会立刻
-     * setCurrent，复查必中。task_id 永远不 setCurrent、也不落对话列表。
+     * 13:11 那次：dispatch_task 返回的 task_id 也走 newConversation()，而且它
+     * 真的会短暂落进对话列表 —— 靠 list() / currentChat() 判真伪挡不住，仓里
+     * 于是多一个 rounds=404 的幽灵 thread。
+     *
+     * 唯一可靠的判据是「这个 tid 有没有真的发出过 complete()」：task_id 永远
+     * 不会进 runRequest。所以这里只做本地的事 —— 给窗口一个名字、把入职卡
+     * 弹在那个窗口里，不写任何仓文件（卡里带凭据，中转仓是公开的，更不能进仓）；
+     * 仓里的 window.json / invites 一律留给 ensureWindow()，由 runRequest 在
+     * 真请求到来时才写。
+     *
+     * 新建窗口后、发第一句之前仓里没有凭证，desk.py join 会明说「发一句就好」，
+     * 不硬拒。newConversation / setCurrent 都是同步调用，这里只丢 worker 立刻返回。
      */
     fun onOpened(tid: String, fromNew: Boolean = false, fromRequest: Boolean = false) {
         if (tid.isBlank() || tid == "_legacy") return
@@ -132,49 +119,24 @@ object YuanbaoLifecycle {
             YuanbaoDiag.note("删除后自动补位，只给标题不发卡：$tid")
             return
         }
-        // 卡和凭证都齐了就别每轮起一次 worker（complete 每轮都会调到这里）。
-        if (cardOk.contains(tid) && winOk.contains(tid)) return
+        // 卡已经在这个窗口弹过就别每轮起一次 worker（complete 每轮都会调到这里）。
+        if (cardOk.contains(tid)) return
         worker.execute {
             runCatching {
                 val ctx = YuanbaoRuntime.context()
                 val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
-                // 只在新开窗/切换这条路径上做真伪确认；真请求直接放行。
-                if (!fromRequest) {
-                    var real = isRealWindow(ctx, tid)
-                    if (!real) {
-                        // 新建窗口是 Fresh，UI 的 setCurrent 可能晚半拍。复查三次，
-                        // 合计 1.2 秒；task_id 这段时间里也不会变成 current。
-                        repeat(3) {
-                            if (!real) {
-                                Thread.sleep(400L)
-                                real = isRealWindow(ctx, tid)
-                            }
-                        }
-                    }
-                    if (!real) {
-                        YuanbaoDiag.note("跳过非窗口 id（dispatch_task 的 task_id）：$tid")
-                        return@runCatching
-                    }
-                }
-                // ① 窗口凭证：仓里这份就是「卡 ↔ 窗口」的匹配点。打工对话 join
-                //    时匿名读它、核对卡上短码；贴了旧卡会立刻说清，不再对着一个
-                //    已删编号空等 80 秒。只新建、幂等、不含任何凭据。
-                val code = tid.take(8)
-                writeWindowFiles(token, tid)
-                if (!cardOk.contains(tid)) {
-                    // ② 先给个名字，侧栏不显示幽灵
-                    titleWindow(tid)
-                    // ③ 本地气泡：含 tid、短码 + 凭据，只显示在这台手机的这个窗口里
-                    YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
-                }
+                // ① 先给个名字，侧栏不显示幽灵
+                titleWindow(tid)
+                // ② 本地气泡：含 tid、短码 + 凭据，只显示在这台手机的这个窗口里
+                YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
                 cardOk.add(tid)
-                YuanbaoDiag.note("窗口已开，凭证+入职卡就位：$tid / $code"
-                    + "（new=$fromNew request=$fromRequest real=true）")
-            }.onFailure { YuanbaoDiag.note("窗口凭证没写成：${it.javaClass.simpleName}") }
+                YuanbaoDiag.note("窗口已开，本地入职卡就位：$tid"
+                    + "（new=$fromNew request=$fromRequest，仓凭证等真请求再写）")
+            }.onFailure { YuanbaoDiag.note("入职卡没写成：${it.javaClass.simpleName}") }
         }
     }
 
-    /** 只写窗口凭证与元信息，不弹卡。开窗钩子和每轮请求都会调，幂等。 */
+    /** 只写窗口凭证与元信息，不弹卡。唯一调用点是 ensureWindow（真请求），幂等。 */
     private fun writeWindowFiles(token: String, tid: String) {
         if (tid.isBlank() || tid == "_legacy" || winOk.contains(tid)) return
         val code = tid.take(8)
@@ -196,8 +158,9 @@ object YuanbaoLifecycle {
     }
 
     /**
-     * 真有请求进来 = 这确实是个对话窗口。补写凭证（不弹卡，卡由 ensureInvite 的
-     * onOpened(fromRequest=true) 负责）。用于开窗钩子漏判时的兜底。
+     * 真有请求进来 = 这确实是个对话窗口。仓里的 window.json / invites 只在
+     * 这里写（runRequest 每轮调一次，winOk 幂等）。dispatch_task 的 task_id
+     * 永远走不到这里，幽灵 thread 就此绝迹。卡仍由 onOpened 在本地弹。
      */
     fun ensureWindow(tid: String) {
         if (tid.isBlank() || tid == "_legacy" || winOk.contains(tid)) return
