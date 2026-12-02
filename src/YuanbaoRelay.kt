@@ -377,10 +377,13 @@ class YuanbaoRelayModel : StreamingChatModel {
         inFlight[key]?.let { return it.await() }
         val pending = CompletableDeferred<ModelReply>()
         inFlight.putIfAbsent(key, pending)?.let { return it.await() }
+        // 每次真发都是新 id：同一句话重发会拿到新回执，不会撞上一次的 outbox。
+        // 上层重试由 inFlight 挡住，不会产生第二份 inbox。
+        val id = newId()
+        // 登记到停止事件表：用户手动停掉任务时才知道该给哪些 rid 写 abort。
+        // 必须在 try 外面，finally 才能注销；协程被取消时 finally 照样执行。
+        YuanbaoStop.register(id, currentThread())
         return try {
-            // 每次真发都是新 id：同一句话重发会拿到新回执，不会撞上一次的 outbox。
-            // 上层重试由 inFlight 挡住，不会产生第二份 inbox。
-            val id = newId()
             val reply = runRequest(id, system, messages, tools, onText)
             pending.complete(reply)
             reply
@@ -390,6 +393,7 @@ class YuanbaoRelayModel : StreamingChatModel {
             pending.completeExceptionally(e)
             throw e
         } finally {
+            YuanbaoStop.unregister(id)
             scope.launch {
                 delay(WAIT_MS + 60_000)
                 inFlight.remove(key, pending)
