@@ -175,10 +175,14 @@ object YuanbaoPush {
 
         val outcome = refs.toString().trim()
         if (outcome.isEmpty() && photos.isEmpty()) return
+        // 入职卡这条 Turn 用专用前缀：它只是给用户复制的 UI 气泡，不是对话历史。
+        // buildRequest 按内容整条跳过；前缀留作第二条识别线，方便排障时一眼看出。
+        val runId = if (payload.optString("kind") == "invite")
+            "yuanbao:invite:$id" else "yuanbao:$id"
         store.append(
             conversationId,
             Turn(userText = "", outcome = outcome, status = "succeeded",
-                 runId = "yuanbao:$id", photos = photos),
+                 runId = runId, photos = photos),
         )
     }
 
