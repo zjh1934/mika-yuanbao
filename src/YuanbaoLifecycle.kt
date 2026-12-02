@@ -80,6 +80,15 @@ object YuanbaoLifecycle {
         }
     }
 
+    /** 真窗口：已经 Open 到它，或它已落进对话列表；task_id 两者都不成立。 */
+    private fun isRealWindow(ctx: android.content.Context, tid: String): Boolean =
+        runCatching {
+            val store = ConversationStore.shared(ctx)
+            val listed = store.list(includeArchived = true).any { it.id == tid }
+            val current = store.currentChat()
+            listed || (current is CurrentChat.Open && current.id == tid)
+        }.getOrDefault(false)
+
     /** 给自动补位 / 刚新建的窗口一个默认标题，侧栏不再是一个没名字的幽灵。 */
     private fun titleWindow(tid: String) {
         runCatching {
@@ -103,13 +112,15 @@ object YuanbaoLifecycle {
      * newConversation / setCurrent 都是同步调用，这里只往 worker 丢任务立刻返回。
      */
     /**
-     * fromNew：id 来自 newConversation()，一定是真窗口。
-     * fromRequest：这个窗口真的发起了 complete()，一定是真窗口，且要穿透
-     *              「删除后自动补位」的抑制期（那个窗口本来就该有自己的卡）。
+     * fromNew：id 来自 newConversation()。但 dispatch_task 内部也会调它，
+     *          所以 fromNew **不能**单独证明这是窗口（11:45 那次 task_id 被
+     *          当成窗口写了 window.json + invites + 弹卡，仓里多一个
+     *          rounds=404 的幽灵 thread）。
+     * fromRequest：这个窗口真的发起了 complete()，一定是真窗口，穿透一切判据。
      *
-     * 上一版只用一个 force，且真伪校验用 list()/exists() 判断。新建窗口那一刻
-     * 状态是 Fresh、还没落盘，list() 查不到、exists() 也 false —— 真窗口被当成
-     * task_id 跳过，入职卡永远不弹，用户对着「在想」干等。这就是 06:30 那次。
+     * 真窗口判据：currentChat 已经 Open 到它，或它已落进对话列表。新建窗口
+     * 那一刻是 Fresh、还没落盘，所以给 1.2 秒复查；真窗口的 UI 会立刻
+     * setCurrent，复查必中。task_id 永远不 setCurrent、也不落对话列表。
      */
     fun onOpened(tid: String, fromNew: Boolean = false, fromRequest: Boolean = false) {
         if (tid.isBlank() || tid == "_legacy") return
@@ -127,16 +138,23 @@ object YuanbaoLifecycle {
             runCatching {
                 val ctx = YuanbaoRuntime.context()
                 val token = YuanbaoTokenStore(ctx).token() ?: return@runCatching
-                // 真伪校验只拦 setCurrent(Open) 路径上的 task_id（dispatch_task 的
-                // 返回值也会经过那里）。Fresh 窗口没落盘，list()/exists() 都查不到，
-                // 绝不能拿它判真伪 —— fromNew / fromRequest 直接视为真。
-                val real = runCatching {
-                    val store = ConversationStore.shared(ctx)
-                    store.list(includeArchived = true).any { it.id == tid } || store.exists(tid)
-                }.getOrDefault(true)
-                if (!fromNew && !fromRequest && !real) {
-                    YuanbaoDiag.note("跳过非窗口 id（多半是 task_id）：$tid")
-                    return@runCatching
+                // 只在新开窗/切换这条路径上做真伪确认；真请求直接放行。
+                if (!fromRequest) {
+                    var real = isRealWindow(ctx, tid)
+                    if (!real) {
+                        // 新建窗口是 Fresh，UI 的 setCurrent 可能晚半拍。复查三次，
+                        // 合计 1.2 秒；task_id 这段时间里也不会变成 current。
+                        repeat(3) {
+                            if (!real) {
+                                Thread.sleep(400L)
+                                real = isRealWindow(ctx, tid)
+                            }
+                        }
+                    }
+                    if (!real) {
+                        YuanbaoDiag.note("跳过非窗口 id（dispatch_task 的 task_id）：$tid")
+                        return@runCatching
+                    }
                 }
                 // ① 窗口凭证：仓里这份就是「卡 ↔ 窗口」的匹配点。打工对话 join
                 //    时匿名读它、核对卡上短码；贴了旧卡会立刻说清，不再对着一个
@@ -151,7 +169,7 @@ object YuanbaoLifecycle {
                 }
                 cardOk.add(tid)
                 YuanbaoDiag.note("窗口已开，凭证+入职卡就位：$tid / $code"
-                    + "（new=$fromNew request=$fromRequest）")
+                    + "（new=$fromNew request=$fromRequest real=true）")
             }.onFailure { YuanbaoDiag.note("窗口凭证没写成：${it.javaClass.simpleName}") }
         }
     }
@@ -197,6 +215,7 @@ object YuanbaoLifecycle {
         if (tid.isBlank() || tid == "_legacy") return
         // 删完当前窗口，Mika 会立刻补一个空窗口；抑制它弹卡，避免「删一个冒一个」
         winOk.remove(tid)
+        cardOk.remove(tid)
         suppressOpenUntil = System.currentTimeMillis() + 1_500L
         emitCleanup("正在删除对话并清理仓库记录…", busy = true)
         worker.execute {
