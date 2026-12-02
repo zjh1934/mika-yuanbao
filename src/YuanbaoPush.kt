@@ -133,7 +133,12 @@ object YuanbaoPush {
             val cur = store.currentChat()
             when (cur) {
                 is CurrentChat.Open -> cur.id
-                else -> store.newConversation().also { store.setCurrent(CurrentChat.Open(it)) }
+                // 兜底只用已经确定下来的窗口。绝不 newConversation()+setCurrent()：
+                // 那会真的开一个窗口并切过去，用户手动停任务后看到「又冒出一个对话」。
+                else -> YuanbaoLifecycle.lastOpenTid() ?: run {
+                    YuanbaoDiag.note("插话没有目标窗口，丢弃：$id")
+                    return
+                }
             }
         }
         val root = dirs.workspace(WorkspaceKey.Conversation(conversationId))
