@@ -48,6 +48,8 @@ object YuanbaoPush {
     private lateinit var store: ConversationStore
     private lateinit var dirs: SandboxDirs
     private val seen = mutableSetOf<String>()
+    // push/ 目录清单的 ETag：没新文件时 GitHub 回 304，不计 core 配额
+    @Volatile private var listEtag: String? = null
 
     @Synchronized
     fun start(context: Context) {
@@ -79,7 +81,9 @@ object YuanbaoPush {
     fun pollOnce() {
         try {
             val token = YuanbaoTokenStore(app).token() ?: return
-            val list = JSONArray(fetch(token, "push"))
+            val (code, body) = fetchDir(token, "push", listEtag)
+            if (code == 304 || code != 200) return
+            val list = JSONArray(body)
             for (i in 0 until list.length()) {
                 val name = list.getJSONObject(i).optString("name")
                 if (!name.endsWith(".json") || name in seen) continue
@@ -191,6 +195,23 @@ object YuanbaoPush {
         .replace(Regex("[\\x00-\\x1f/\\\\\\[\\]()]"), "_")
         .take(60).ifBlank { "附件" }
 
+    /** 目录清单走条件请求：目录没变时 304 不计 core 配额，整轮直接跳过。 */
+    private fun fetchDir(token: String, path: String, etag: String?): Pair<Int, String> {
+        val c = connection(token, path, etag)
+        return try {
+            when (c.responseCode) {
+                304 -> 304 to ""
+                200 -> {
+                    listEtag = c.getHeaderField("ETag")
+                    200 to c.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+                }
+                else -> c.responseCode to ""
+            }
+        } finally {
+            c.disconnect()
+        }
+    }
+
     private fun fetch(token: String, path: String): String =
         String(connection(token, path).inputStream.use { it.readBytes() }, Charsets.UTF_8)
 
@@ -204,12 +225,13 @@ object YuanbaoPush {
             inputStream.use { it.readBytes() }
         }
 
-    private fun connection(token: String, path: String): HttpURLConnection {
+    private fun connection(token: String, path: String, etag: String? = null): HttpURLConnection {
         val c = URL("https://api.github.com/repos/$REPO/contents/$path?ref=$BRANCH")
             .openConnection() as HttpURLConnection
         c.requestMethod = "GET"
         c.setRequestProperty("Authorization", "Bearer $token")
         c.setRequestProperty("Accept", "application/vnd.github+json")
+        etag?.let { c.setRequestProperty("If-None-Match", it) }
         c.setRequestProperty("User-Agent", "mika-yuanbao-push")
         c.connectTimeout = 12_000
         c.readTimeout = 25_000
