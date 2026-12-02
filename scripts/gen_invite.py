@@ -27,6 +27,8 @@ FORBIDDEN = [
     'export ', 'Authorization: Bearer', 'ghp_', '建议', '撤销',
     '前台轮', '后台执行轮', '前台那一轮', '派下去之后',
     '别把对话关掉', '只有我说停才停', '长期活儿', '接管', '控制链路',
+    '没有用来打招呼的那一份', '手上有能用的动作就出 tool_call',
+    '只有确实办成了', '简单回复', '回完就完', '不执行', '前台轮', '后台轮',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
 if bad:
@@ -38,7 +40,9 @@ MUST = [
     'desk.py write', 'parts', 'stop_reason', 'tool_call', 'tools', 'system',
     'py_compile', 'head -40', 'raw.githubusercontent.com', '.yuanbao_auth',
     'desk.py wait', 'desk.py schema', 'frames/', '短码', '核对',
-    '每一句都是要办事的', '一次一个', '按来的顺序',
+    '每一件事都是要在手机上办成的', '一次一个', '按来的顺序',
+    '每一轮按它自带的角色说明', '本轮形态', '交完立刻 wait 接下一份',
+    '后面那份才是真正去点屏幕的',
     '120 分钟', '60 秒', '等待预算用完', '目标清单', '观测诊断',
     'snapshotId', 'partial', 'found:false', 'ref', '旧画面',
 ]
