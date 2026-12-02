@@ -39,6 +39,13 @@ FORBIDDEN = [
     '按来的顺序', '一次一个', '别回不带 tool_call', '事没办完',
     '只有确实办成了', '交完立刻 wait 接执行轮', '每一件事都是要在手机上办成的',
     '角色说明要动作的那一轮', '角色说明要文字的那一轮', '别停在这一轮',
+    # v0.19：R2-H 点名的四处诱导，写回模板直接报错。
+    # 「自己决定回什么」「别沿用上一份的印象」是给模型预设会犯错；
+    # 「等一会儿是正常的」是预先替异常准备好圆场话；
+    # 「拿不准/不确定」把 check 抬成权威。
+    '自己决定回什么', '你帮我处理这些 JSON', '照你手上这一份自己判断',
+    '别沿用上一份的印象', '等一会儿是正常的', '拿不准参数', '不确定格式先 check',
+    '按这一轮自带的角色说明和工具自己决定', '工具自己决定回什么',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
 if bad:
@@ -49,8 +56,9 @@ MUST = [
     '__TID__', '__TOKEN__', '__CODE__', 'desk.py init', 'desk.py join', 'desk.py read',
     'desk.py write', 'parts', 'stop_reason', 'tool_call', 'tools',
     'py_compile', 'head -30', 'raw.githubusercontent.com', '.yuanbao_auth',
-    'desk.py wait', 'desk.py schema', 'frames/', '短码', '核对',
-    '自己决定回什么', '原样摊开', '角色说明全文', '别把地址当链接点开',
+    'desk.py wait', 'frames/', '短码', '核对',
+    '读它、把回复按文末格式写回仓', '原样摊开', '角色说明全文',
+    '别把地址当链接点开', '交完跑 python3 desk.py wait 拉下一份',
     '120 分钟', '60 秒', '工具名和参数只从这一份 tools 取',
 ]
 miss = [w for w in MUST if w not in TPL]
@@ -92,7 +100,7 @@ watch_tpl = ROOT.parent / 'relay_daemon/invite_card.md'
 watch_tpl.write_text(TPL, encoding='utf-8')
 print('  [ok] relay_daemon/invite_card.md')
 
-md = ('# 新对话入职提示词（v0.18.0 · 三端同源）\n\n'
+md = ('# 新对话入职提示词（v0.19.0 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
@@ -111,13 +119,18 @@ md = ('# 新对话入职提示词（v0.18.0 · 三端同源）\n\n'
       '- 新建窗口（加号、右上角、其他入口都走 `newConversation()`）→ 本地直接弹卡\n'
       '- 一个窗口来来回回多少句、多少件活，都是同一个 tid，不换卡\n'
       '- 入职单 / 中转仓 / APP 用同一份 invite_card.md 生成，逐字一致\n\n'
-      '## 这一版做减法\n\n'
-      '`read` 只把 Mika 原始请求原样摊开：角色说明全文、tools、messages（截图落盘）。'
-      '不再判形态、不写目标清单、不教进度块、不挡回执、不自动合成任何回复。'
-      '该怎么回由模型读这一轮自带的 system 自己决定 —— Mika 的规矩只在它自己的 '
-      'system 里，中转层不另立第二套。'
-      'Mika 一句话会连着/并发来好几轮，每轮一个独立文件；`wait` 默认在岗 120 分钟，'
-      '只跳过刚交掉的那一份，别的待办早已在仓里就立刻摊开。\n')
+      '## 进模型眼睛的文本只许是 Mika 原始输入\n\n'
+      '`read` 原样摊开：角色说明全文、tools、messages（截图落盘）。不判形态、'
+      '不写目标清单、不教进度块、不挡回执、不自动合成任何回复。'
+      'v0.19 又删掉四处：read 尾部的收口话、wait 退出语（改成 `[idle]` 机器记号）、'
+      '截图的「旧帧」标注、卡里的安抚语与「自己判断」元指令。'
+      'Mika 一句话会连着/并发来好几轮，每轮一个独立文件。\n\n'
+      '## 机制留在传输层，不进 prompt\n\n'
+      '- `work/ttl.json` 是两端超时单一真值，读不到时双端都回落到同一个 20 分钟默认值\n'
+      '- 超 ttl 未回执的轮次写 `work/stale/<rid>.json` 墓碑，不再静默消失\n'
+      '- 回执 PUT 失败落本地 `.yuanbao_outbox_q`，`wait` 每心跳冲账\n'
+      '- APP 408 前先写 `model/abort/<rid>.json` 留痕，避免双端各自放弃后被重说重复执行\n'
+      '- 门铃 10 秒、Push 列目录带 `If-None-Match`（304 不计 core）、DevLog 5 分钟合并写\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
 print('  [ok] %s (%d B)' % (out_md.name, len(md.encode())))
