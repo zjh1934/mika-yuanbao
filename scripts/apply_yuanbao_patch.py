@@ -85,19 +85,20 @@ patch(
 """,
 )
 
-# 5a) 所有「新建对话窗口」入口最终都走 newConversation()：加号、右上角、
-#     侧栏、定时、分支、文件库…。id 一生成就发卡，不等用户发第一句。
-#     fromNew=true：此刻窗口还是 Fresh、没落盘，不能用 list()/exists() 判真伪。
+# 5a) ConversationStore.newConversation() 只是「发一个 UUID」。
+#     用户点加号走它，dispatch_task 的 task_id、删完补位的空窗口、定时任务、
+#     分支、文件库也走它。以前把弹卡挂在这里，用户手动停任务后会冒出一张
+#     入职卡、还把兜底 tid 改成补位 id —— 现在这里只做无副作用登记。
 patch(
     "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
     """    fun newConversation(): String = UUID.randomUUID().toString()""",
     """    fun newConversation(): String = UUID.randomUUID().toString().also {
-        com.wangzan101.mika.settings.YuanbaoLifecycle.onOpened(it, fromNew = true)
+        com.wangzan101.mika.settings.YuanbaoLifecycle.onAllocated(it)
     }""",
 )
 
-# 5b) 切回一个已有窗口也补一次（cardOk 按 tid 去重，不会重复弹）。
-#     setCurrent 是 @Synchronized，onOpened 只往 worker 丢任务立刻返回。
+# 5b) setCurrent(Open) 只观察窗口、定下兜底 id，不弹卡。
+#     setCurrent 是 @Synchronized，钩子必须立刻返回。
 patch(
     "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
     """        _current.value = target
@@ -113,6 +114,20 @@ patch(
     private fun readCurrent(): CurrentChat? {""",
 )
 
+# 5c) 真正「用户点了新建对话窗口」在 ChatConversationOps.newConversation()。
+#     加号、右上角、侧栏、归档后另开都收敛到这个函数；停止任务、补位、
+#     dispatch_task 的子会话都不调它。卡只在这里弹，不在对话中间插。
+patch(
+    "app/src/main/java/com/wangzan101/mika/chat/ui/ChatConversationOps.kt",
+    """        vm.refreshMainModel()
+        // 还没说过话:胶囊上是一张新对话卡片(编号等说出来再定,见 begin)
+        session.markCurrent(CurrentChat.Fresh)""",
+    """        vm.refreshMainModel()
+        com.wangzan101.mika.settings.YuanbaoLifecycle.onUserNewWindow(fresh)
+        // 还没说过话:胶囊上是一张新对话卡片(编号等说出来再定,见 begin)
+        session.markCurrent(CurrentChat.Fresh)""",
+)
+
 # 5) 删除对话的那一刻就告诉仓：用全限定名，不改上游 import；onDeleted 内部全异步，不挡 @Synchronized
 patch(
     "app/src/main/java/com/wangzan101/mika/chat/ConversationStore.kt",
@@ -121,6 +136,33 @@ patch(
     """fun delete(conversationId: String) {
         com.wangzan101.mika.settings.YuanbaoLifecycle.onDeleted(conversationId)
         bumpArchiveVersion(conversationId)""",
+)
+
+# 6) 用户手动停止任务：在 run?.cancel() 之前写停止事件。
+#    TaskRun.cancel() 直接取消协程，AgentLoop 那次 complete() 没有任何回执；
+#    不写的话打工对话会一直挂着、还可能迟交一份没人收的回执。
+#    通知栏按钮、胶囊停止、输入框停止键最终都走这个 ACTION_CANCEL 分支。
+patch(
+    "app/src/main/java/com/wangzan101/mika/task/TaskService.kt",
+    """            ACTION_CANCEL -> if (run != null && center.cancelIfQueued(run)) cancelQueued(run) else run?.cancel()""",
+    """            ACTION_CANCEL -> {
+                com.wangzan101.mika.settings.YuanbaoStop.noteUserStop("task_service")
+                if (run != null && center.cancelIfQueued(run)) cancelQueued(run) else run?.cancel()
+            }""",
+)
+
+# 7) 进度条 / 问题卡上的停止：这条路径走 frontdesk，不一定经过 TaskService。
+patch(
+    "app/src/main/java/com/wangzan101/mika/chat/ui/DeskChatOps.kt",
+    """    fun cancel(taskId: String) {
+        val id = _ui.value.conversationId ?: return
+        vm.scope.launch(vm.io) { deps.desk(id).cancel(taskId) }
+    }""",
+    """    fun cancel(taskId: String) {
+        val id = _ui.value.conversationId ?: return
+        com.wangzan101.mika.settings.YuanbaoStop.noteUserStop("desk_card")
+        vm.scope.launch(vm.io) { deps.desk(id).cancel(taskId) }
+    }""",
 )
 
 print("yuanbao patch applied OK")
