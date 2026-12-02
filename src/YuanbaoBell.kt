@@ -34,7 +34,9 @@ object YuanbaoBell {
     private const val SIGNAL_REPO = "zjh1934/yuanbao-phone-relay"
     private const val SIGNAL_BRANCH = "relay"
     private const val SIGNAL_PATH = "bell/tick.txt"
-    private const val POLL_MS = 2_000L
+    // 条件请求 304 不计 core，但 2 秒一次仍把请求量顶到 1800/h；
+    // 回执本身分钟级，10 秒足够，常态降到 360/h。
+    private const val POLL_MS = 10_000L
 
     @Volatile private var started = false
 
@@ -51,7 +53,7 @@ object YuanbaoBell {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             var etag: String? = null
             var first = true
-            var backoff = 2_000L
+            var backoff = POLL_MS
             while (isActive) {
                 try {
                     val token = YuanbaoTokenStore(app).token()
