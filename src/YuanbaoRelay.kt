@@ -463,13 +463,12 @@ class YuanbaoRelayModel : StreamingChatModel {
 
     /** 窗口创建时 Lifecycle 已经发过卡；这里只是首启无 token / 卡被清掉时的兜底。
      *  去重放在 Lifecycle 里「写成功才算」，失败会重试，不会把卡永久吞掉。 */
-    private fun ensureInvite(token: String, tid: String) {
-        if (tid.isBlank() || tid == "_legacy") return
-        // 用户真的在这个窗口发了请求 → 这一定是真窗口。
-        // fromRequest 同时跳过「真伪校验」和「删除后补位抑制」：Fresh 窗口还没落盘，
-        // 用 list()/exists() 判真伪会把它误杀；这一句是入职卡的最后保证。
-        YuanbaoLifecycle.onOpened(tid, fromRequest = true)
-    }
+    // 这里原本有 ensureInvite()：每轮 complete 都调 onOpened(fromRequest=true)
+    // 补弹一次入职卡。15:48 进程被杀、15:50 重启后，它往一个聊了半天的窗口
+    // 里又插了一张卡（日志 new=false request=true），就是截图里「下午 3:50」
+    // 突然冒出来的那张。弹卡状态现在落 SharedPreferences 按 tid 去重，
+    // 补弹也不再需要：卡只在用户新建窗口那一刻由 ConversationStore 的钩子弹。
+    // 删掉补弹，卡就绝不会出现在对话中间。
 
     /** 正文来自 InviteCard（从 invite_card.md 生成），和守望入职卡、兜底 md 逐字一致。 */
     private fun invitePrompt(tid: String, token: String): String =
@@ -484,11 +483,9 @@ class YuanbaoRelayModel : StreamingChatModel {
             // 三端对齐：把本地还活着的 Mika 对话写进仓，守望据此 GC 已删的对话。
             // 内容没变就零请求；失败也不影响这一轮干活。
             runCatching { YuanbaoLifecycle.sync() }
-            // 这个 Mika 对话第一次发请求时，把它的专属入职卡推回同一个对话。
-            // 新元宝对话拿卡里的 tid 直接 join，不用列清单、不用抢、不会被别的实例改回去。
-            ensureInvite(token, currentThread())
             // 真有请求 = 这确实是个对话窗口。补写凭证，哪怕开窗钩子把它误判成幽灵
             // 而跳过了，打工对话 join 时也能核对上。只新建、幂等。
+            // 入职卡不在这里弹：那是 UI 气泡，只在开窗那一刻给一次。
             runCatching { YuanbaoLifecycle.ensureWindow(currentThread()) }
             val request = buildRequest(id, system, messages, tools)
             // 每轮真实工具字典写进日志：前台只有 4 个 desk 工具，后台才有 phone_*，
@@ -597,6 +594,12 @@ class YuanbaoRelayModel : StreamingChatModel {
      * "Repository rule violations / GITHUB_PERSONAL_ACCESS_TOKEN"）。
      * 卡整段不进仓，任何 PAT / b64 凭据串都打码。打工对话不需要看卡。
      */
+    /** 认「入职卡气泡」看结构，不盯某一句文案 —— 文案一改版特征串就失效。
+     *  这不是脱敏：是 UI 气泡和模型输入之间的隔离，命中就整条不进请求。 */
+    private fun isInviteCard(text: String): Boolean =
+        (text.contains("desk.py init") && text.contains("desk.py join")) ||
+        (text.contains(".yuanbao_auth") && text.contains("stop_reason"))
+
     private fun redactForRepo(text: String): String {
         if (text.contains("这批记录来自同一个 Mika 对话窗口") ||
             text.contains("desk.py init") ||
@@ -614,7 +617,7 @@ class YuanbaoRelayModel : StreamingChatModel {
             if (!m.role.name.equals("USER", ignoreCase = true)) continue
             val t = m.parts.filterIsInstance<Part.Text>()
                 .joinToString(" ") { it.text }.trim()
-            if (t.isNotBlank()) return t.take(500)
+            if (t.isNotBlank() && !isInviteCard(t)) return t.take(500)
         }
         return ""
     }
@@ -664,6 +667,11 @@ class YuanbaoRelayModel : StreamingChatModel {
             put("last_seen_snapshot_id", latestSnapshot(messages))
             put("messages", buildJsonArray {
                 messages.forEach { m ->
+                    // 入职卡是给用户复制的本地气泡，不是对话历史。它是 store.append
+                    // 进去的一条 Turn，会一直留在窗口里；进程重启后又弹一张时，
+                    // 旧卡也会跟着进下一轮 messages。整条跳过，别让「我手机上
+                    // 装着 Mika…」变成模型输入，也别让卡里的 b64 凭据进公开仓。
+                    if (m.parts.any { it is Part.Text && isInviteCard(it.text) }) return@forEach
                     addJsonObject {
                         put("role", m.role.name)
                         put("author", m.author.name)
