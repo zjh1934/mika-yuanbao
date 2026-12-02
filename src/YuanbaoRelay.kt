@@ -99,6 +99,10 @@ private const val BRANCH = "relay"
 private const val API = "https://api.github.com/repos/$REPO/contents"
 private const val POLL_MS = 4_000L
 private const val WAIT_MS = 20 * 60_000L
+// 两端超时读同一份 work/ttl.json。读不到时 desk.py 也回落到同一个 20 分钟默认值，
+// 不会出现「APP 已放弃、打工端还在等」，用户重说就被执行两遍。
+@Volatile private var ttlWaitMs: Long = WAIT_MS
+@Volatile private var ttlReadAt: Long = 0L
 private const val MAX_IMAGE_EDGE = 1400
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
@@ -393,6 +397,25 @@ class YuanbaoRelayModel : StreamingChatModel {
         }
     }
 
+    /** 两端超时单一真值：work/ttl.json。读一次缓存 5 分钟，失败回落到 WAIT_MS。 */
+    private fun waitLimitMs(token: String): Long {
+        val now = System.currentTimeMillis()
+        if (now - ttlReadAt < 300_000L) return ttlWaitMs
+        ttlReadAt = now
+        runCatching {
+            val r = getFile(token, "work/ttl.json", null)
+            if (r.code == 200) {
+                val body = decodeContent(r.body)
+                if (body != null) {
+                    val v = JSON.parseToJsonElement(body)
+                        .jsonObject["app_wait_ms"]?.jsonPrimitive?.content?.toLongOrNull()
+                    if (v != null && v > 0) ttlWaitMs = v
+                }
+            }
+        }
+        return ttlWaitMs
+    }
+
     private fun newId(): String =
         UUID.randomUUID().toString().replace("-", "").take(16) +
             System.currentTimeMillis().toString(36).takeLast(8)
@@ -499,7 +522,7 @@ class YuanbaoRelayModel : StreamingChatModel {
             var pollMs = POLL_MS
             var streamSeq = 1
             val spoken = StringBuilder()
-            val deadline = System.currentTimeMillis() + WAIT_MS
+            val deadline = System.currentTimeMillis() + waitLimitMs(token)
             while (System.currentTimeMillis() < deadline) {
                 // 门铃一响就提前醒去查；没响才按 pollMs 等（限流时自动放慢）。
                 // 之前是死等 15 秒，回执早写好了屏幕却一直不动，就是这里。
@@ -557,6 +580,11 @@ class YuanbaoRelayModel : StreamingChatModel {
                 }
                 return@withContext reply
             }
+            // 双端各自放弃会留出「用户重说 → 同一动作执行两遍」的窗口，先留痕。
+            runCatching {
+                putNewFile(token, "model/abort/$id.json",
+                    """{"rid":"$id","thread":"${currentThread()}","ts":${System.currentTimeMillis() / 1000},"reason":"wait_timeout"}""")
+            }
             // 4xx 不会被 RetryPolicy 判为瞬时故障，这里交出后任务停在原处，不再重复发请求。
             YuanbaoDiag.note("请求 $id 等不到回执，已停住")
             throw ModelError.Server(408, "元宝还没有回仓（$id）")
@@ -604,18 +632,6 @@ class YuanbaoRelayModel : StreamingChatModel {
 
     /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
     /** 最近一帧截图在 messages 里的位置；没有图返回 -1。 */
-    private fun frameIndexOf(messages: List<Message>): Int {
-        var last = -1
-        messages.forEachIndexed { i, m ->
-            if (m.parts.any { it is Part.Image }) last = i
-        }
-        return last
-    }
-
-    /** 最后一条消息是否带截图：false 表示最近一帧是旧画面，不是当前屏。 */
-    private fun lastMsgHasImage(messages: List<Message>): Boolean =
-        messages.lastOrNull()?.parts?.any { it is Part.Image } == true
-
     /** 本轮工具结果里最后一个 snapshotId，供回执引用时核对。 */
     private fun latestSnapshot(messages: List<Message>): String {
         var snap = ""
@@ -642,11 +658,10 @@ class YuanbaoRelayModel : StreamingChatModel {
             // 拿不到就归 _legacy（旧请求也落这里），至少不会把多个对话混成一条队列。
             put("thread", currentThread())
             put("system", system)
-            // 观测元信息：不复制截图字节，只标清「最近一帧在哪、是不是当前屏、
-            // 本轮最新 snapshotId」。打工对话据此不会拿旧画面去点新按钮。
-            put("frame_index", frameIndexOf(messages))
-            put("frame_is_current", lastMsgHasImage(messages))
-            put("latest_snapshot_id", latestSnapshot(messages))
+            // 只带原始标识符，不带 APP 对画面的判断。frame_index / frame_is_current
+            // 是「最后一条 message 有没有 image」这种启发式推出来的结论，写进请求
+            // 等于中转层先替模型断定哪张是当前屏；删掉，判定交回模型自己看截图。
+            put("last_seen_snapshot_id", latestSnapshot(messages))
             put("messages", buildJsonArray {
                 messages.forEach { m ->
                     addJsonObject {
