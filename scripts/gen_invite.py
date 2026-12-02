@@ -29,6 +29,8 @@ FORBIDDEN = [
     '别把对话关掉', '只有我说停才停', '长期活儿', '接管', '控制链路',
     '没有用来打招呼的那一份', '手上有能用的动作就出 tool_call',
     '只有确实办成了', '简单回复', '回完就完', '不执行', '前台轮', '后台轮',
+    '第一次出 tool_call 时按角色说明列出可观察结果', '清单跨轮保留',
+    '跨轮存活的待办清单',
 ]
 bad = [w for w in FORBIDDEN if w in TPL]
 if bad:
@@ -45,6 +47,8 @@ MUST = [
     '后面那份才是真正去点屏幕的',
     '120 分钟', '60 秒', '等待预算用完', '目标清单', '观测诊断',
     'snapshotId', 'partial', 'found:false', 'ref', '旧画面',
+    '只跳过刚交掉的那一轮', '<task_progress>', 'criteria', 'confirmed',
+    'Pending goal IDs', '执行轮', '别写 <task_progress>',
 ]
 miss = [w for w in MUST if w not in TPL]
 if miss:
@@ -85,7 +89,7 @@ watch_tpl = ROOT.parent / 'relay_daemon/invite_card.md'
 watch_tpl.write_text(TPL, encoding='utf-8')
 print('  [ok] relay_daemon/invite_card.md')
 
-md = ('# 新对话入职提示词（v0.14 · 三端同源）\n\n'
+md = ('# 新对话入职提示词（v0.17.0 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
@@ -108,7 +112,9 @@ md = ('# 新对话入职提示词（v0.14 · 三端同源）\n\n'
       'Mika 一句话会连着/并发来好几轮，每轮一个独立文件，按序处理不丢。'
       '工具结果全文进下一轮 `read`（控件树 ref、snapshotId、截图落盘）。'
       '事没办完就出 `tool_call`，办成了才回不带 `tool_call` 的纯文字收尾。'
-      '`wait` 默认在岗 120 分钟；目标清单跨轮保留，未划掉的项会挡住提前收尾。'
+      '`wait` 默认在岗 120 分钟，只跳过刚交掉的那一份，别的待办早已在仓里就立刻摊开。'
+      '进度块只写在执行轮：第一份带 tool_call 的回执用 `<task_progress>{"criteria":[…]}` 建清单，'
+      '之后用 `{"confirmed":[{"id":N,"evidence":"…"}]}` 划掉；写在派活轮会原样露成 JSON 气泡。'
       '观测诊断把 treeQuality partial / found:false / 帧时序提到最前；'
       '回执引用的 ref 与 snapshotId 必须来自本轮观测。\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
