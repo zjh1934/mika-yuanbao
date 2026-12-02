@@ -481,22 +481,15 @@ class YuanbaoRelayModel : StreamingChatModel {
                 val tid = currentThread()
                 val seq = roundSeq.getAndIncrement()
                 val base = Json.parseToJsonElement(request).jsonObject
+                // 轮次页就是 Mika 原始请求的镜像。只加定位用的 rid / thread / seq，
+                // 不塞 output_shape、task_state、形态提示这类我们自造的内容 ——
+                // 那等于在 Mika 自带的 system 之外又立第二套规矩，模型会照着它
+                // 回一句「我去办」而不是自己读 system 去派活。
                 val page = buildJsonObject {
                     base.forEach { (k, v) -> put(k, v) }
                     put("rid", id)
                     put("thread", tid)
                     put("seq", seq)
-                    put("task_step", 1)
-                    put("user", lastUserText(messages))
-                    put("claimed", false)
-                    put("output_shape", buildJsonObject {
-                        put("end", "{\"parts\":[{\"type\":\"text\",\"text\":\"……\"}],\"stop_reason\":\"EndTurn\"}")
-                        put("act", "{\"parts\":[{\"type\":\"tool_call\",\"id\":\"c1\",\"name\":\"工具名\",\"arguments\":\"{}\"}],\"stop_reason\":\"ToolUse\"}")
-                    })
-                    put("task_state", buildJsonObject {
-                        put("status", "working")
-                        put("step", 1)
-                    })
                 }.toString()
                 putNewFile(token, "threads/$tid/rounds/%020d-%s.json".format(seq, id), page)
             }.onFailure { YuanbaoDiag.note("轮次写仓没成：${it.javaClass.simpleName}") }
