@@ -118,61 +118,63 @@ object YuanbaoLifecycle {
     }
 
     /**
-     * 窗口事件：newConversation() 生成 id 时、setCurrent(Open) 切窗口时、
-     * 以及这个窗口真发了 complete() 时。一个窗口一辈子只弹一张卡。
-     *
-     * 15:48 进程被杀重启，cardOk 内存集合清零；15:50 用户点「继续」那一轮
-     * 的 ensureInvite 又往一个聊了半天的窗口里插了一张入职卡。所以是否弹过
-     * 卡必须落 SharedPreferences，不能只在内存里记。
-     *
-     * 15:43 还有一处：dispatch_task 的 task_id 也走 newConversation()，
-     * 日志里「窗口已开，本地入职卡就位：f8953da7…」那个 id 就是 15:43:54
-     * 工具结果里的 task_id。判据用事件顺序：用户开窗后会紧接一次
-     * setCurrent(Open)，task_id 永远没有；「切回已有窗口」也不该插卡。
-     *
-     * 这里只做本地的事 —— 给窗口名字、弹本地气泡，不写任何仓文件（卡里带
-     * 凭据，中转仓公开）；仓里的 window.json / invites 留给 ensureWindow()，
-     * 由 runRequest 在真请求到来时才写。
+     * 底层发号：ConversationStore.newConversation() 只是分配一个 UUID。
+     * dispatch_task 的 task_id、删完补位的空窗口、定时/分支/文件库都走它。
+     * 以前把弹卡挂在这里，用户手动停掉一个任务后会冒出一张入职卡、还把
+     * lastOpenTid 改成补位 id，后面发的文字就落进另一个窗口 —— 真 bug。
+     * 这里任何副作用都不做，弹卡只由 onUserNewWindow() 负责。
      */
-    fun onOpened(tid: String, fromNew: Boolean = false) {
+    fun onAllocated(tid: String) {
+        // 故意留空：保留钩子只是为了不再误挂别处。
+    }
+
+    /**
+     * setCurrent(Open) 时观察窗口：只定下兜底 id，绝不弹卡。
+     * 前台派出的隐藏子会话（deskParent != null）不算用户窗口，别让它
+     * 把同一个窗口的后台轮次甩进另一个 tid。
+     */
+    fun onOpened(tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
-        // 删完当前窗口 Mika 会自己补一个空窗口：只给标题，不弹卡、不写仓。
-        // 放在最前面，保证补位窗口不会被下面的事件顺序判据顺手挡掉名字。
+        if (System.currentTimeMillis() < suppressOpenUntil) return
+        val store = runCatching {
+            ConversationStore.shared(YuanbaoRuntime.context())
+        }.getOrNull() ?: return
+        if (runCatching { store.deskParent(tid) != null }.getOrDefault(false)) return
+        lastOpenTid = tid
+    }
+
+    /**
+     * 用户真的点了「新建对话窗口」：ChatConversationOps.newConversation()
+     * 调到这里。加号、右上角、侧栏、归档后另开都收敛到那一个函数；
+     * 停止任务、删完补位、dispatch_task 的 task_id 都不会调它。
+     */
+    fun onUserNewWindow(tid: String) {
+        if (tid.isBlank() || tid == "_legacy") return
         if (System.currentTimeMillis() < suppressOpenUntil) {
             worker.execute { titleWindow(tid) }
             YuanbaoDiag.note("删除后自动补位，只给标题不发卡：$tid")
             return
         }
-        // 只认这一种弹卡时机：用户新建窗口 → newConversation(fromNew) 先给 id，
-        // 紧接着 setCurrent(Open) 切过去再调一次，靠 pendingNewTid 把两次对上。
-        // dispatch_task 的 task_id 也走 newConversation(fromNew)，但永远没有
-        // 那次 setCurrent；「切回已有窗口」同样不该在聊了半天的对话中间插卡。
-        val cur = curOpenId()
-        if (fromNew) {
-            // 冷启动第一个窗口没有旧窗口可切，直接弹；别留 pending，
-            // 否则紧接着那次 setCurrent 会再走到这里弹第二张。
-            if (cur != null && tid != cur) {
-                pendingNewTid = tid
-                YuanbaoDiag.note("新建窗口先记下，等 setCurrent：${tid.take(8)}")
-                return
-            }
-            pendingNewTid = null
-        } else if (pendingNewTid == tid) {
-            pendingNewTid = null            // 用户开窗后的那次 setCurrent，放行
-        } else {
-            YuanbaoDiag.note("切到已有窗口，不在对话中间插卡：${tid.take(8)}")
-            return
-        }
-        if (cur != null && tid != cur) {
-            YuanbaoDiag.note("跳过非用户窗口的窗口事件：${tid.take(8)}")
-            return
-        }
         lastOpenTid = tid
-        // 卡已经弹过就别每轮起一次 worker。落盘那份挡进程重启，内存那份挡并发。
+        pendingNewTid = null
+        popCard(tid, "user_new_window")
+    }
+
+    /** 冷启动恢复的窗口没经过 newConversation()，第一次真请求时补一张卡。
+     *  cardShown 落在手机本地按 tid 去重，不会往聊了半天的窗口里再插一张。 */
+    private fun ensureCardForCurrent() {
+        val cur = curOpenId() ?: return
+        if (System.currentTimeMillis() < suppressOpenUntil) return
+        lastOpenTid = cur
+        popCard(cur, "cold_start")
+    }
+
+    /** 弹卡只此一处：本地 UI 气泡，不写仓。卡里带凭据，仓是公开的。 */
+    private fun popCard(tid: String, why: String) {
+        if (cardOk.contains(tid)) return
         val app = runCatching { YuanbaoRuntime.context() }.getOrNull()
-        if (cardOk.contains(tid) || (app != null && cardShown(app, tid))) return
-        // 同步占位：newConversation 和 setCurrent 可能连着两次进来，worker 还没
-        // 跑完时两边都通过检查就会弹两张。失败再撤掉，允许重试。
+        if (app != null && cardShown(app, tid)) return
+        // 同步占位：并发进来两次只会弹一张。失败撤掉，允许重试。
         cardOk.add(tid)
         worker.execute {
             runCatching {
@@ -181,13 +183,10 @@ object YuanbaoLifecycle {
                     cardOk.remove(tid)
                     return@runCatching
                 }
-                // ① 先给个名字，侧栏不显示幽灵
                 titleWindow(tid)
-                // ② 本地气泡：含 tid、短码 + 凭据，只显示在这台手机的这个窗口里
                 YuanbaoPush.showInvite(ctx, tid, InviteCard.render(tid, token))
                 markCardShown(ctx, tid)
-                YuanbaoDiag.note("窗口已开，本地入职卡就位：$tid"
-                    + "（new=$fromNew，仓凭证等真请求再写）")
+                YuanbaoDiag.note("窗口已开，本地入职卡就位：$tid（$why，仓凭证等真请求再写）")
             }.onFailure {
                 cardOk.remove(tid)
                 YuanbaoDiag.note("入职卡没写成：${it.javaClass.simpleName}")
@@ -232,12 +231,53 @@ object YuanbaoLifecycle {
         }
     }
 
+    /**
+     * 用户手动停止任务：写一条窗口级停止事件 + 给当时挂起的每个 rid 写 abort。
+     * work/stop/<tid>.json 用带 sha 的更新（同一个窗口可以停第二次，ts 要变），
+     * model/abort/<rid>.json 只新建（别覆盖已有的 wait_timeout 留痕）。
+     * 这是传输层取消信号，不是给模型的第二套提示词；desk.py 读到就跳过这些轮次。
+     */
+    fun noteStop(tid: String, rids: List<String>, source: String) {
+        if (tid.isBlank() || tid == "_legacy") return
+        val stamp = System.currentTimeMillis() / 1000
+        worker.execute {
+            runCatching {
+                val token = YuanbaoTokenStore(YuanbaoRuntime.context()).token()
+                    ?: return@runCatching
+                val body = JSONObject()
+                    .put("tid", tid)
+                    .put("ts", stamp)
+                    .put("by", "mika-app")
+                    .put("reason", "user_cancelled")
+                    .put("source", source)
+                    .put("rids", JSONArray(rids))
+                    .toString()
+                put(token, "work/stop/$tid.json", body, 3)
+                rids.forEach { rid ->
+                    val ab = JSONObject()
+                        .put("rid", rid)
+                        .put("thread", tid)
+                        .put("ts", stamp)
+                        .put("reason", "user_cancelled")
+                        .toString()
+                    putIfAbsent(token, "model/abort/$rid.json", ab, 3)
+                }
+                YuanbaoDiag.note("用户手动停止任务，已写停止事件："
+                    + "tid=${tid.take(8)} rids=${rids.size} source=$source")
+            }.onFailure {
+                YuanbaoDiag.note("写停止事件没成：${it.javaClass.simpleName}")
+            }
+        }
+    }
+
     /** ConversationStore.delete() 第一行调用。只起一个排队任务，立刻返回。 */
     fun onDeleted(tid: String) {
         if (tid.isBlank() || tid == "_legacy") return
         // 删完当前窗口，Mika 会立刻补一个空窗口；抑制它弹卡，避免「删一个冒一个」
         winOk.remove(tid)
         cardOk.remove(tid)
+        // 兜底 id 不能再指着已删窗口，否则后台轮次会写进一个不存在的 tid。
+        if (lastOpenTid == tid) lastOpenTid = null
         if (pendingNewTid == tid) pendingNewTid = null
         runCatching { clearCardShown(YuanbaoRuntime.context(), tid) }
         suppressOpenUntil = System.currentTimeMillis() + 1_500L
@@ -290,6 +330,9 @@ object YuanbaoLifecycle {
     fun sync(context: Context = YuanbaoRuntime.context()) {
         val app = context.applicationContext
         val now = System.currentTimeMillis()
+        // 进程被杀后恢复的窗口没走过 newConversation()：第一次真请求补一张卡。
+        // 放在 20 秒早退之前，按 tid 落盘去重，不会在对话中间重复插卡。
+        runCatching { ensureCardForCurrent() }
         if (lastIds != null && now - lastSync < 20_000L) return
         val ids = mutableSetOf<String>()
         runCatching {
