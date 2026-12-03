@@ -100,7 +100,7 @@ watch_tpl = ROOT.parent / 'relay_daemon/invite_card.md'
 watch_tpl.write_text(TPL, encoding='utf-8')
 print('  [ok] relay_daemon/invite_card.md')
 
-md = ('# 新对话入职提示词（v0.21.0 · 三端同源）\n\n'
+md = ('# 新对话入职提示词（v0.22.0 · 三端同源）\n\n'
       '> Mika 里新建一个对话窗口，卡会直接出现在那个窗口里，整块复制贴给新对话即可。\n'
       '> 卡里 tid 已写死，凭据只在 init 那一行、存到打工对话本地，不进任何仓。\n'
       '> 气泡没出现时，把 `<TID>` / `<TOKEN>` 换掉整块复制：\n\n```\n'
@@ -137,6 +137,12 @@ md = ('# 新对话入职提示词（v0.21.0 · 三端同源）\n\n'
       ' + `model/abort/<rid>.json`（reason=user_cancelled）；`desk.py` 读到就跳过停止前挂起的轮次，'
       '不交回执、不报完成，并在 `read` 里讲清「任务已被用户手动停掉，停在原处」。'
       '弹卡只在用户真正新建窗口时发生，停止/补位/task_id 不再插卡、不改兜底 tid\n'
+      '- 观测回到 Mika 原生层次：控件树 + `visibleText`(OCR) 为主，截图只在树差时附'
+      '（`ScreenSession.adaptiveVision`）；旧屏由 `HistoryPruner` 换文本占位、'
+      '`view_past_screens` 按 screenshotId 回看。APP 不再追加自造的「最近一帧」字段，'
+      '不猜服务商图片上限（`Capabilities.kt:14` 明写「未知时不猜」）；'
+      '`desk.py read` 把顶层 `attachments` 也按内容哈希/screenshot_id 稳定落盘摊开，'
+      '同一张屏在多轮里指向同一个 `frames/` 文件，不再每轮被当成新图\n'
       '- 门铃 10 秒、Push 列目录带 `If-None-Match`（304 不计 core）、DevLog 5 分钟合并写\n')
 out_md = ROOT.parent / '新对话入职提示词.md'
 out_md.write_text(md, encoding='utf-8')
