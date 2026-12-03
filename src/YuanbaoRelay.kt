@@ -316,6 +316,10 @@ fun ProviderStore.ensureYuanbao() {
 /** 元宝坐在 ChatModel 槽位里。不是 OpenAI 兼容端点，是把接口的入参/出参经中转仓异步往返。 */
 class YuanbaoRelayModel : StreamingChatModel {
     override val name: String = "yuanbao"
+    // maxImages 不设：上游 Capabilities.kt:14 写死「服务商明确公布的一次请求
+    // 图片上限；未知时不猜」，834f331 全树也没有一处给它赋具体值。中转仓不是
+    // 模型服务商，硬编一个数字等于替 Mika 猜。旧屏让 upstream 的
+    // HistoryPruner + view_past_screens 按 screenshotId 管，见 buildRequest 注释。
     override val capabilities = Capabilities(
         toolCalls = true, vision = true, contextTokens = 128_000, reasoning = false,
         promptCaching = PromptCaching.None,
@@ -637,22 +641,16 @@ class YuanbaoRelayModel : StreamingChatModel {
         }
     }.getOrDefault("_legacy")
 
-    /** 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。 */
-    /** 最近一帧截图在 messages 里的位置；没有图返回 -1。 */
-    /** 本轮工具结果里最后一个 snapshotId，供回执引用时核对。 */
-    private fun latestSnapshot(messages: List<Message>): String {
-        var snap = ""
-        val re = Regex("\"snapshotId\"\\s*:\\s*\"([^\"]+)\"")
-        messages.forEach { m ->
-            m.parts.forEach { p ->
-                if (p is Part.ToolResult) {
-                    re.find(p.content)?.let { snap = it.groupValues[1] }
-                }
-            }
-        }
-        return snap
-    }
-
+    /**
+     * 请求里带完整上下文：文字、工具往返、思考，以及缩放后的屏幕画面。
+     *
+     * 旧截图怎么裁、哪一屏算当前屏，是 Mika 自己的事：
+     * HistoryPruner.limitImages / prune 把旧图换成
+     * 「(earlier screen image omitted; to see it again use view_past_screens…)」，
+     * tool_result 里带 snapshotId + 控件树 + visibleText(OCR)。
+     * 中转层只原样复刻 Mika 传进来的 messages，不另算「最近一帧」、
+     * 不猜服务商的图片上限（Capabilities.kt:14 明写「未知时不猜」）。
+     */
     private fun buildRequest(id: String, system: String, messages: List<Message>, tools: List<ToolSpec>): String =
         buildJsonObject {
             put("id", id)
@@ -665,10 +663,9 @@ class YuanbaoRelayModel : StreamingChatModel {
             // 拿不到就归 _legacy（旧请求也落这里），至少不会把多个对话混成一条队列。
             put("thread", currentThread())
             put("system", system)
-            // 只带原始标识符，不带 APP 对画面的判断。frame_index / frame_is_current
-            // 是「最后一条 message 有没有 image」这种启发式推出来的结论，写进请求
-            // 等于中转层先替模型断定哪张是当前屏；删掉，判定交回模型自己看截图。
-            put("last_seen_snapshot_id", latestSnapshot(messages))
+            // 不再追加二开自造的「最近一帧」字段：Mika 原始请求里没有它，
+            // 上游靠 tool_result 里的 snapshotId + HistoryPruner 管旧屏，
+            // 不需要中转层再算一遍。frame_index / frame_is_current 同理早删。
             put("messages", buildJsonArray {
                 messages.forEach { m ->
                     // 入职卡是给用户复制的本地气泡，不是对话历史。它是 store.append
